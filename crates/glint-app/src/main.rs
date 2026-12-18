@@ -391,6 +391,7 @@ impl GlintApp {
                 .col_resizable(true)
                 .sortable(true)
                 .col_movable(false)
+                .col_selectable(false)
         });
 
         // Focus search bar immediately on launch

@@ -8,6 +8,9 @@ license.workspace = true
 name = "glint"
 path = "src/main.rs"
 
+[features]
+driver = ["gpui-kit/driver"]
+
 [dependencies]
 glint-core = { path = "../glint-core" }
 gpui-kit = "1.0.0"
