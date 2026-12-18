@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check core and CLI
+        run: cargo check -p glint-core -p glint-cli --tests
+      - name: Run release tests (with MallocScribble)
+        env:
+          MallocScribble: "1"
+        run: cargo test --release -p glint-core -p glint-cli

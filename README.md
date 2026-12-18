@@ -1,0 +1,56 @@
+# Glint
+
+A lightning-fast, low-memory, Everything-Search-compatible macOS file search engine and native Metal-accelerated GPUI desktop app written in Rust.
+
+## Features
+
+- **Everything Search semantics (`Match Path` ON by default):** space-separated `AND` terms match anywhere across the full path — plus `|` (`OR`), `!` (`NOT`), `< >` grouping (with literal `(` and `)`), `"..."` literal phrases, slash anchoring (`Contents/Resources`, `/prefix`, `suffix/`, `a/**/b`), and filters (`file:`, `folder:`, `ext:`, `size:`, `dm:`, `dc:`, `in:`, `parent:`, `regex:`, `case:`, `nocase:`, `path:`, `nopath:`).
+- **Zero-copy `GLT1` v2 `mmap` snapshot:** 16 KiB-aligned columnar format (~53 B/entry on real macOS corpora) opening in **~2 ms** with full deep structural validation and private `0600` atomic publication.
+- **64-plane bit-sliced SIMD filter + Leaf-Bitmap & Direct CSR executor:** sub-millisecond to single-digit-millisecond search and Parallel Top-K sorting across **13M–30M+ files**, with `< 0.2 ms` viewport paging and Unicode-accurate UTF-16 highlight spans.
+- **Live macOS `FSEvents` + Delta Overlay:** native `CoreServices` `FSEventStream` with volume UUID verification, firmlink-safe `getattrlistbulk(2)` single-directory reconciliation, two-way merged total-order paging, and atomic background compaction.
+- **Native Rust GPU Desktop UI (`glint-app`):** built on [`gpui-kit`](https://github.com/longbridge/gpui-kit) (120 FPS GPU-accelerated UI, virtualized data table over millions of rows, instant type-ahead highlights, Quick Look, Finder reveal, column sorting, and light/dark themes) in a single native executable.
+
+## Workspace Layout
+
+```text
+crates/
+├── glint-core   # Core engine: getattrlistbulk walker, GLT1 mmap snapshot, SIMD bit-sliced search, live FSEvents overlay
+├── glint-cli    # CLI indexer, live search, and 14M / 30M benchmark runner
+└── glint-app    # Native GPUI desktop application (gpui-kit)
+```
+
+## Benchmarks (Apple Silicon, 13.6M real macOS files)
+
+| Query / Operation | Hits | Latency (warm) |
+|---|---:|---:|
+| `mmap` cold open (trusted) | 13,610,694 | **2.1 ms** |
+| `"ScanSnap Online"` | 752 | **0.28 ms** |
+| `e` (`PathAsc`) | 13,609,787 | **0.42 ms** |
+| `Library` (`NameAsc`, `LiveIndex`) | 3,489,394 | **0.77 ms** |
+| `Library` (`SizeDesc`, `LiveIndex` Top-K) | 3,489,394 | **6.35 ms** |
+| `Contents/Resources` | 499,849 | **1.43 ms** |
+| Live typing (`scansn` → `scansnap`) | 14,964 | **0.20–0.23 ms** |
+| 100-row viewport page + UTF-16 highlights | 100 | **0.03–0.16 ms** |
+
+## Quick Start
+
+```bash
+# Run the full test suite (10,000-query differential oracle + live FSEvents overlay + corruption tests)
+MallocScribble=1 cargo test --release -p glint-core -p glint-cli
+
+# Launch the native GPUI desktop app
+cargo run --release -p glint-app
+
+# Or use the CLI directly
+cargo build --release -p glint-cli
+./target/release/glint-cli index / ~/.cache/glint/index.glt
+./target/release/glint-cli search ~/.cache/glint/index.glt "Contents/Resources .nib"
+```
+
+## Permissions (macOS)
+
+To index your entire Mac (including `~/Library`, `~/Documents`, and `~/Desktop`), grant **Full Disk Access** to Glint (or your terminal when running via CLI) in **System Settings → Privacy & Security → Full Disk Access**.
+
+## License
+
+[MIT](LICENSE)

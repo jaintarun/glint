@@ -1,0 +1,6 @@
+/target
+.DS_Store
+*.glt
+*.glt.tmp.*
+*.swp
+*.swo
