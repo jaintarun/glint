@@ -12,8 +12,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Check core and CLI
-        run: cargo check -p glint-core -p glint-cli --tests
+      - name: Check entire workspace (core, CLI, native GPUI app)
+        run: cargo check --workspace --tests
       - name: Run release tests (with MallocScribble)
         env:
           MallocScribble: "1"

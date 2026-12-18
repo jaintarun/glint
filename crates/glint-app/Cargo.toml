@@ -1,0 +1,14 @@
+[package]
+name = "glint-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "glint"
+path = "src/main.rs"
+
+[dependencies]
+glint-core = { path = "../glint-core" }
+gpui-kit = "1.0.0"
+libc = "0.2"

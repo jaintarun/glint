@@ -47,6 +47,19 @@ cargo build --release -p glint-cli
 ./target/release/glint-cli search ~/.cache/glint/index.glt "Contents/Resources .nib"
 ```
 
+## Keyboard Shortcuts (`glint-app`)
+
+| Shortcut | Action |
+|---|---|
+| `⌘F` | Focus search bar |
+| `Tab` | Switch focus between search bar and results table |
+| `⏎` / `⌘O` / Double-click | Open selected file or folder |
+| `⌘R` | Reveal selected item in Finder |
+| `⌘⇧C` | Copy full path to clipboard |
+| `⌘Y` | Quick Look preview |
+| `Esc` | Clear search query and return to search bar |
+| `⌘Q` | Quit Glint |
+
 ## Permissions (macOS)
 
 To index your entire Mac (including `~/Library`, `~/Documents`, and `~/Desktop`), grant **Full Disk Access** to Glint (or your terminal when running via CLI) in **System Settings → Privacy & Security → Full Disk Access**.

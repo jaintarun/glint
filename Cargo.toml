@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/glint-core",
     "crates/glint-cli",
+    "crates/glint-app",
 ]
 
 [workspace.package]
