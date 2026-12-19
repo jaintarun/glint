@@ -150,23 +150,28 @@ struct GlintTableDelegate {
 
 impl GlintTableDelegate {
     fn new(on_sort_changed: impl Fn(SortSpec) + 'static) -> Self {
+        let zero_pad = Edges::all(px(0.));
         let columns = vec![
             Column::new("name", "Name")
                 .width(px(330.))
                 .min_width(px(140.))
+                .paddings(zero_pad)
                 .sortable(),
             Column::new("path", "Path")
                 .width(px(592.))
                 .min_width(px(180.))
+                .paddings(zero_pad)
                 .sort(ColumnSort::Ascending),
             Column::new("size", "Size")
                 .width(px(90.))
                 .min_width(px(72.))
+                .paddings(zero_pad)
                 .text_right()
                 .sortable(),
             Column::new("mtime", "Date Modified")
                 .width(px(148.))
                 .min_width(px(124.))
+                .paddings(zero_pad)
                 .text_right()
                 .sortable(),
         ];
@@ -317,6 +322,11 @@ impl TableDelegate for GlintTableDelegate {
         let is_right = matches!(col_ix, 2 | 3);
         div()
             .w_full()
+            .h_full()
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .when(is_right, |el| el.justify_end())
             .text_size(px(12.))
             .line_height(px(16.))
             .font_weight(if active {
@@ -329,7 +339,6 @@ impl TableDelegate for GlintTableDelegate {
             } else {
                 theme.table_head_foreground
             })
-            .when(is_right, |el| el.text_right())
             .child(self.columns[col_ix].name.clone())
     }
 
@@ -344,6 +353,7 @@ impl TableDelegate for GlintTableDelegate {
         let pal = palette(theme.mode.is_dark());
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
+        let grid_border = theme.table_row_border;
 
         let Some(row) = self.get_row(row_ix).cloned() else {
             return div().into_any_element();
@@ -378,6 +388,10 @@ impl TableDelegate for GlintTableDelegate {
                 h_flex()
                     .id(("cell-name", row_ix))
                     .w_full()
+                    .h_full()
+                    .px(px(10.))
+                    .border_r_1()
+                    .border_color(grid_border)
                     .items_center()
                     .gap(px(7.))
                     .overflow_hidden()
@@ -410,15 +424,26 @@ impl TableDelegate for GlintTableDelegate {
                 div()
                     .id(("cell-path", row_ix))
                     .w_full()
+                    .h_full()
+                    .px(px(10.))
+                    .border_r_1()
+                    .border_color(grid_border)
+                    .flex()
+                    .items_center()
                     .overflow_hidden()
-                    .text_ellipsis_middle()
-                    .whitespace_nowrap()
-                    .text_size(px(12.))
-                    .line_height(px(17.))
-                    .font_weight(FontWeight::NORMAL)
-                    .text_color(muted)
                     .tooltip(move |window, cx| Tooltip::new(full_dir_tip.clone()).build(window, cx))
-                    .child(styled)
+                    .child(
+                        div()
+                            .w_full()
+                            .overflow_hidden()
+                            .text_ellipsis_middle()
+                            .whitespace_nowrap()
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(muted)
+                            .child(styled),
+                    )
                     .into_any_element()
             }
             // Column 2: Human-readable Size (12/17 NORMAL, tabular numerals)
@@ -430,7 +455,13 @@ impl TableDelegate for GlintTableDelegate {
                 };
                 div()
                     .w_full()
-                    .text_right()
+                    .h_full()
+                    .px(px(10.))
+                    .border_r_1()
+                    .border_color(grid_border)
+                    .flex()
+                    .items_center()
+                    .justify_end()
                     .text_size(px(12.))
                     .line_height(px(17.))
                     .font_weight(FontWeight::NORMAL)
@@ -442,7 +473,11 @@ impl TableDelegate for GlintTableDelegate {
             // Column 3: Local Date Modified (12/17 NORMAL, tabular numerals)
             3 => div()
                 .w_full()
-                .text_right()
+                .h_full()
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .justify_end()
                 .text_size(px(12.))
                 .line_height(px(17.))
                 .font_weight(FontWeight::NORMAL)

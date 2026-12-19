@@ -121,7 +121,7 @@ pub fn apply_glint_theme(cx: &mut App) {
             c.table_hover = rgb(0x303034).into();
             c.table_active = rgb(0x243F60).into();
             c.table_active_border = transparent;
-            c.table_row_border = transparent;
+            c.table_row_border = rgb(0x2C2C30).into();
             c.status_bar = rgb(0x28282B).into();
             c.status_bar_border = rgb(0x3B3B40).into();
         } else {
@@ -158,7 +158,7 @@ pub fn apply_glint_theme(cx: &mut App) {
             c.table_hover = rgb(0xF1F3F6).into();
             c.table_active = rgb(0xDCEBFF).into();
             c.table_active_border = transparent;
-            c.table_row_border = transparent;
+            c.table_row_border = rgb(0xE6E9EE).into();
             c.status_bar = rgb(0xF5F5F7).into();
             c.status_bar_border = rgb(0xD9DCE1).into();
         }
