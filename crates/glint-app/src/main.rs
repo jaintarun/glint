@@ -5,9 +5,13 @@
 
 extern crate gpui_kit as gpui;
 
+mod history;
+mod macos;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,9 +23,17 @@ use glint_core::{
 use gpui_kit::assets::Assets;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Theme, ThemeMode, h_flex, v_flex};
+use gpui_kit::component::table::{
+    Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
+};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, Theme, ThemeMode, h_flex, v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+
+use crate::history::{HistoryEntry, SearchHistory, format_relative_time};
+use crate::macos::MacEvent;
 
 actions!(
     glint,
@@ -29,6 +41,9 @@ actions!(
         Quit,
         FocusSearch,
         ToggleFocus,
+        ToggleHistory,
+        HistoryPrev,
+        HistoryNext,
         OpenSelected,
         RevealInFinder,
         CopySelectedPath,
@@ -38,6 +53,8 @@ actions!(
 );
 
 const PAGE_WINDOW: usize = 256;
+const HISTORY_VISIBLE_LIMIT: usize = 12;
+const HISTORY_SETTLE_DELAY: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScopeFilter {
@@ -60,6 +77,22 @@ impl ScopeFilter {
             ScopeFilter::All => "All",
             ScopeFilter::Files => "Files",
             ScopeFilter::Folders => "Folders",
+        }
+    }
+
+    fn as_key(self) -> &'static str {
+        match self {
+            ScopeFilter::All => "all",
+            ScopeFilter::Files => "files",
+            ScopeFilter::Folders => "folders",
+        }
+    }
+
+    fn from_key(s: &str) -> Self {
+        match s {
+            "files" => ScopeFilter::Files,
+            "folders" => ScopeFilter::Folders,
+            _ => ScopeFilter::All,
         }
     }
 
@@ -366,19 +399,28 @@ struct GlintApp {
     selected_path: Option<String>,
     status_snapshot: EngineStatus,
     active_cancel: Option<Arc<AtomicBool>>,
+    history: SearchHistory,
+    history_open: bool,
+    history_selected: usize,
+    last_input_change: Option<Instant>,
+    last_recorded_sig: Option<(String, bool, bool, ScopeFilter)>,
+    mac_events: Arc<Mutex<Receiver<MacEvent>>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl GlintApp {
     fn new(
         backend: Arc<Mutex<SharedBackend>>,
+        mac_events: Arc<Mutex<Receiver<MacEvent>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let input_state = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search files… e.g. Contents/Resources .nib !Italian size:>10mb")
-                .clean_on_escape()
+                .placeholder(format!(
+                    "Search files… ({} summon · ⌘⇧H history · e.g. Contents/Resources .nib)",
+                    macos::hotkey_display_label()
+                ))
         });
 
         let sort_spec = Arc::new(Mutex::new(SortSpec::default()));
@@ -404,14 +446,21 @@ impl GlintApp {
         // Live keystroke search subscription
         subscriptions.push(cx.subscribe_in(&input_state, window, {
             let input_state = input_state.clone();
-            move |this, _, ev: &InputEvent, _window, cx| match ev {
+            move |this, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
                     let q = input_state.read(cx).value().to_string();
                     this.last_query = q;
+                    this.last_input_change = Some(Instant::now());
+                    this.history_selected = 0;
                     this.run_search(cx);
                 }
                 InputEvent::PressEnter { .. } => {
-                    this.open_selected(cx);
+                    if this.history_open {
+                        this.apply_selected_history(window, cx);
+                    } else {
+                        this.record_current_query(true);
+                        this.open_selected(cx);
+                    }
                 }
                 _ => {}
             }
@@ -421,12 +470,15 @@ impl GlintApp {
         subscriptions.push(cx.subscribe_in(&table_state, window, {
             move |this, table, ev: &TableEvent, _window, cx| match ev {
                 TableEvent::SelectRow(ix) => {
+                    this.history_open = false;
                     this.selected_row = Some(*ix);
                     this.selected_path = table.update(cx, |t, _| t.delegate_mut().full_path_at(*ix));
                     cx.notify();
                 }
                 TableEvent::DoubleClickedRow(ix) => {
+                    this.history_open = false;
                     this.selected_row = Some(*ix);
+                    this.record_current_query(true);
                     if let Some(path) = table.update(cx, |t, _| t.delegate_mut().full_path_at(*ix)) {
                         this.selected_path = Some(path.clone());
                         spawn_open(&path);
@@ -437,25 +489,71 @@ impl GlintApp {
             }
         }));
 
-        // Poll background indexer / live FSEvents version every 250ms to refresh UI smoothly
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(250)).await;
-            let keep_going = this.update(cx, |app, cx| {
-                let (status, should_refresh) = {
-                    let mut guard = app.backend.lock().unwrap();
-                    let refresh = guard.needs_ui_refresh;
-                    guard.needs_ui_refresh = false;
-                    (guard.status.clone(), refresh)
-                };
-                app.status_snapshot = status;
-                if should_refresh {
-                    app.run_search(cx);
-                } else {
-                    cx.notify();
+        // Poll macOS native events (50ms) + background indexer / settle history (250ms)
+        cx.spawn_in(window, async move |this, cx| {
+            let mut tick: u32 = 0;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                tick = tick.wrapping_add(1);
+                let keep_going = this.update_in(cx, |app, window, cx| {
+                    // 1. Drain native macOS hotkey / menu bar events immediately
+                    let pending_events: Vec<MacEvent> = {
+                        let rx = app.mac_events.lock().unwrap();
+                        let mut out = Vec::new();
+                        while let Ok(ev) = rx.try_recv() {
+                            out.push(ev);
+                        }
+                        out
+                    };
+                    for ev in pending_events {
+                        match ev {
+                            MacEvent::FocusSearch => {
+                                app.input_state.update(cx, |s, cx| s.focus(window, cx));
+                                cx.notify();
+                            }
+                            MacEvent::ShowHistory => {
+                                app.history_open = true;
+                                app.history_selected = 0;
+                                app.input_state.update(cx, |s, cx| s.focus(window, cx));
+                                cx.notify();
+                            }
+                            MacEvent::Reindex => {
+                                app.trigger_reindex();
+                            }
+                            MacEvent::Quit => {
+                                cx.quit();
+                                return;
+                            }
+                        }
+                    }
+
+                    // 2. Every 250ms: sync backend status + idle-settle search history
+                    if tick % 5 == 0 {
+                        let (status, should_refresh) = {
+                            let mut guard = app.backend.lock().unwrap();
+                            let refresh = guard.needs_ui_refresh;
+                            guard.needs_ui_refresh = false;
+                            (guard.status.clone(), refresh)
+                        };
+                        app.status_snapshot = status;
+
+                        if let Some(t) = app.last_input_change {
+                            if t.elapsed() >= HISTORY_SETTLE_DELAY && app.last_hits > 0 {
+                                app.record_current_query(false);
+                                app.last_input_change = None;
+                            }
+                        }
+
+                        if should_refresh {
+                            app.run_search(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                });
+                if keep_going.is_err() {
+                    break;
                 }
-            });
-            if keep_going.is_err() {
-                break;
             }
         })
         .detach();
@@ -478,10 +576,94 @@ impl GlintApp {
             selected_path: None,
             status_snapshot,
             active_cancel: None,
+            history: SearchHistory::load_default(),
+            history_open: false,
+            history_selected: 0,
+            last_input_change: None,
+            last_recorded_sig: None,
+            mac_events,
             _subscriptions: subscriptions,
         };
         app.run_search(cx);
         app
+    }
+
+    fn record_current_query(&mut self, explicit: bool) {
+        let trimmed = self.last_query.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let sig = (trimmed.clone(), self.match_path, self.case_sensitive, self.scope);
+        if !explicit && self.last_recorded_sig.as_ref() == Some(&sig) {
+            return;
+        }
+        if self.history.record(
+            &trimmed,
+            self.match_path,
+            self.case_sensitive,
+            self.scope.as_key(),
+            explicit,
+        ) {
+            self.last_recorded_sig = Some(sig);
+        }
+    }
+
+    fn visible_history(&self) -> Vec<(usize, HistoryEntry)> {
+        self.history
+            .filtered(&self.last_query, HISTORY_VISIBLE_LIMIT)
+            .into_iter()
+            .map(|(idx, e)| (idx, e.clone()))
+            .collect()
+    }
+
+    fn apply_history_entry(
+        &mut self,
+        entry: &HistoryEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.match_path = entry.match_path;
+        self.case_sensitive = entry.case_sensitive;
+        self.scope = ScopeFilter::from_key(&entry.scope);
+        self.last_query = entry.query.clone();
+        self.history_open = false;
+        self.history_selected = 0;
+        self.last_input_change = None;
+        self.input_state.update(cx, |s, cx| {
+            s.set_value(entry.query.clone(), window, cx);
+            s.focus(window, cx);
+        });
+        self.record_current_query(true);
+        self.run_search(cx);
+    }
+
+    fn apply_selected_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.visible_history();
+        if let Some((_, entry)) = items.get(self.history_selected).or_else(|| items.first()) {
+            let entry = entry.clone();
+            self.apply_history_entry(&entry, window, cx);
+        } else {
+            self.history_open = false;
+            cx.notify();
+        }
+    }
+
+    fn step_history(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.visible_history();
+        if items.is_empty() {
+            self.history_open = false;
+            cx.notify();
+            return;
+        }
+        if !self.history_open {
+            self.history_open = true;
+            self.history_selected = if delta < 0 { items.len() - 1 } else { 0 };
+        } else {
+            let len = items.len() as isize;
+            self.history_selected = (self.history_selected as isize + delta).rem_euclid(len) as usize;
+        }
+        self.input_state.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
     }
 
     fn effective_query(&self) -> String {
@@ -558,24 +740,28 @@ impl GlintApp {
     }
 
     fn open_selected(&mut self, cx: &mut Context<Self>) {
+        self.record_current_query(true);
         if let Some(p) = self.current_selected_path(cx) {
             spawn_open(&p);
         }
     }
 
     fn reveal_selected(&mut self, cx: &mut Context<Self>) {
+        self.record_current_query(true);
         if let Some(p) = self.current_selected_path(cx) {
             let _ = Command::new("open").arg("-R").arg(&p).spawn();
         }
     }
 
     fn copy_selected_path(&mut self, cx: &mut Context<Self>) {
+        self.record_current_query(true);
         if let Some(p) = self.current_selected_path(cx) {
             cx.write_to_clipboard(ClipboardItem::new_string(p));
         }
     }
 
     fn quick_look_selected(&mut self, cx: &mut Context<Self>) {
+        self.record_current_query(true);
         if let Some(p) = self.current_selected_path(cx) {
             let _ = Command::new("qlmanage").arg("-p").arg(&p).spawn();
         }
@@ -600,11 +786,21 @@ impl Render for GlintApp {
         let theme = cx.theme();
         let bg = theme.background;
         let bar_bg = theme.secondary;
+        let popover_bg = theme.popover;
+        let accent_bg = theme.accent;
         let border = theme.border;
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
         let primary = theme.primary;
         let is_dark = theme.mode.is_dark();
+        let history_items = if self.history_open {
+            self.visible_history()
+        } else {
+            Vec::new()
+        };
+        let history_selected = self.history_selected;
+        let history_count = self.history.len();
+        let is_filtered_history = !self.last_query.trim().is_empty();
 
         let (dot_color, status_text) = match &self.status_snapshot {
             EngineStatus::Loading(msg) => (gpui::yellow(), msg.clone()),
@@ -626,14 +822,17 @@ impl Render for GlintApp {
             )
         };
 
-        let selected_preview = self
-            .selected_path
-            .clone()
-            .unwrap_or_else(|| "⏎ Open · ⌘R Finder · ⌘⇧C Copy Path · ⌘Y Quick Look · Tab Switch".to_string());
+        let selected_preview = self.selected_path.clone().unwrap_or_else(|| {
+            format!(
+                "{} Summon · ⌘⇧H History · ⏎ Open · ⌘R Finder · ⌘⇧C Copy Path · ⌘Y Quick Look",
+                macos::hotkey_display_label()
+            )
+        });
 
         v_flex()
             .key_context("GlintApp")
             .track_focus(&self.focus_handle)
+            .relative()
             .size_full()
             .bg(bg)
             .text_color(fg)
@@ -644,6 +843,7 @@ impl Render for GlintApp {
                 this.input_state.update(cx, |s, cx| s.focus(window, cx));
             }))
             .on_action(cx.listener(|this, _: &ToggleFocus, window, cx| {
+                this.history_open = false;
                 let input_focused = this.input_state.read(cx).focus_handle(cx).is_focused(window);
                 if input_focused {
                     this.table_state.update(cx, |t, cx| {
@@ -652,6 +852,18 @@ impl Render for GlintApp {
                 } else {
                     this.input_state.update(cx, |s, cx| s.focus(window, cx));
                 }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleHistory, window, cx| {
+                this.history_open = !this.history_open;
+                this.history_selected = 0;
+                this.input_state.update(cx, |s, cx| s.focus(window, cx));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &HistoryPrev, window, cx| {
+                this.step_history(-1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &HistoryNext, window, cx| {
+                this.step_history(1, window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenSelected, _, cx| {
                 this.open_selected(cx);
@@ -666,13 +878,20 @@ impl Render for GlintApp {
                 this.quick_look_selected(cx);
             }))
             .on_action(cx.listener(|this, _: &ClearOrEscape, window, cx| {
-                if !this.last_query.is_empty() {
+                if this.history_open {
+                    this.history_open = false;
+                    this.input_state.update(cx, |s, cx| s.focus(window, cx));
+                    cx.notify();
+                } else if !this.last_query.is_empty() {
                     this.last_query.clear();
+                    this.last_input_change = None;
                     this.input_state
                         .update(cx, |s, cx| s.set_value("", window, cx));
                     this.run_search(cx);
+                    this.input_state.update(cx, |s, cx| s.focus(window, cx));
+                } else {
+                    macos::hide_to_menubar();
                 }
-                this.input_state.update(cx, |s, cx| s.focus(window, cx));
             }))
             // --- Top Search & Filter Toolbar ---
             .child(
@@ -706,6 +925,24 @@ impl Render for GlintApp {
                             .flex_1()
                             .child(Input::new(&self.input_state).cleanable(true).small()),
                     )
+                    // Search History button (⌘⇧H / ⌥↓)
+                    .child({
+                        let btn = Button::new("btn-history")
+                            .small()
+                            .icon(IconName::Undo2)
+                            .label("History")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.history_open = !this.history_open;
+                                this.history_selected = 0;
+                                this.input_state.update(cx, |s, cx| s.focus(window, cx));
+                                cx.notify();
+                            }));
+                        if self.history_open {
+                            btn.primary()
+                        } else {
+                            btn.outline()
+                        }
+                    })
                     // Match Path toggle (ON by default!)
                     .child({
                         let btn = Button::new("toggle-path")
@@ -777,14 +1014,216 @@ impl Render for GlintApp {
                             }),
                     ),
             )
-            // --- Virtualized 120 FPS Results Table ---
+            // --- Virtualized 120 FPS Results Table + Floating Search History Popover ---
             .child(
-                div().flex_1().w_full().overflow_hidden().child(
-                    DataTable::new(&self.table_state)
-                        .stripe(true)
-                        .bordered(true)
-                        .small(),
-                ),
+                div()
+                    .relative()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        DataTable::new(&self.table_state)
+                            .stripe(true)
+                            .bordered(true)
+                            .small(),
+                    )
+                    .when(self.history_open, |parent| {
+                        let header_title = if is_filtered_history {
+                            format!("Matching History ({})", history_items.len())
+                        } else {
+                            format!("Recent Searches ({history_count})")
+                        };
+                        let mut list = v_flex().w_full().py_1();
+                        if history_items.is_empty() {
+                            list = list.child(
+                                div()
+                                    .px_3()
+                                    .py_4()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child(if history_count == 0 {
+                                        "No search history yet. Searches are saved when you press Enter or pause typing."
+                                    } else {
+                                        "No saved searches match your current query."
+                                    }),
+                            );
+                        } else {
+                            for (row_idx, (orig_idx, entry)) in history_items.into_iter().enumerate()
+                            {
+                                let is_sel = row_idx == history_selected;
+                                let entry_for_click = entry.clone();
+                                let rel_time = format_relative_time(entry.last_used_unix);
+                                let mut badges = h_flex().items_center().gap_1().flex_shrink_0();
+                                if !entry.match_path {
+                                    badges = badges.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(bar_bg)
+                                            .border_1()
+                                            .border_color(border)
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Name"),
+                                    );
+                                }
+                                if entry.case_sensitive {
+                                    badges = badges.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(bar_bg)
+                                            .border_1()
+                                            .border_color(border)
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Aa"),
+                                    );
+                                }
+                                if entry.scope != "all" {
+                                    badges = badges.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(bar_bg)
+                                            .border_1()
+                                            .border_color(border)
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(ScopeFilter::from_key(&entry.scope).label()),
+                                    );
+                                }
+                                if entry.use_count > 1 {
+                                    badges = badges.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(format!("×{}", entry.use_count)),
+                                    );
+                                }
+
+                                list = list.child(
+                                    h_flex()
+                                        .id(("history-row", row_idx))
+                                        .w_full()
+                                        .px_3()
+                                        .py_1p5()
+                                        .gap_2()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .bg(if is_sel { accent_bg } else { popover_bg })
+                                        .hover(|s| s.bg(accent_bg))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.apply_history_entry(&entry_for_click, window, cx);
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::Search)
+                                                .xsmall()
+                                                .text_color(if is_sel { primary } else { muted }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .whitespace_nowrap()
+                                                .text_sm()
+                                                .font_weight(if is_sel {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(fg)
+                                                .child(entry.query.clone()),
+                                        )
+                                        .child(badges)
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .flex_shrink_0()
+                                                .child(rel_time),
+                                        )
+                                        .child(
+                                            Button::new(("history-del", row_idx))
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Close)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.history.remove_at(orig_idx);
+                                                    let new_len = this.visible_history().len();
+                                                    if this.history_selected >= new_len {
+                                                        this.history_selected =
+                                                            new_len.saturating_sub(1);
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                );
+                            }
+                        }
+
+                        parent.child(
+                            div()
+                                .id("history-popover")
+                                .absolute()
+                                .top(px(6.))
+                                .left(px(74.))
+                                .w(px(680.))
+                                .bg(popover_bg)
+                                .border_1()
+                                .border_color(border)
+                                .rounded_lg()
+                                .shadow_lg()
+                                .overflow_hidden()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .px_3()
+                                        .py_2()
+                                        .items_center()
+                                        .justify_between()
+                                        .bg(bar_bg)
+                                        .border_b_1()
+                                        .border_color(border)
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(fg)
+                                                        .child(header_title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted)
+                                                        .child("⌥↑↓ navigate · ⏎ apply · Esc close"),
+                                                ),
+                                        )
+                                        .when(history_count > 0, |hdr| {
+                                            hdr.child(
+                                                Button::new("btn-clear-history")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Clear All")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.history.clear();
+                                                        this.history_selected = 0;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        }),
+                                )
+                                .child(list),
+                        )
+                    }),
             )
             // --- Compact Bottom Status Bar ---
             .child(
@@ -1132,9 +1571,10 @@ fn main() {
         .with_assets(Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            let mac_events = Arc::new(Mutex::new(macos::init_macos_integration()));
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
+                if macos::is_driver_mode() && cx.windows().is_empty() {
                     cx.quit();
                 }
             })
@@ -1142,7 +1582,11 @@ fn main() {
 
             cx.set_menus(vec![Menu {
                 name: "Glint".into(),
-                items: vec![MenuItem::action("Quit Glint", Quit)],
+                items: vec![
+                    MenuItem::action("Search History…", ToggleHistory),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit Glint", Quit),
+                ],
                 disabled: false,
             }]);
 
@@ -1150,6 +1594,11 @@ fn main() {
                 KeyBinding::new("cmd-q", Quit, None),
                 KeyBinding::new("cmd-f", FocusSearch, Some("GlintApp")),
                 KeyBinding::new("tab", ToggleFocus, Some("GlintApp")),
+                KeyBinding::new("cmd-shift-h", ToggleHistory, Some("GlintApp")),
+                KeyBinding::new("alt-up", HistoryPrev, Some("GlintApp")),
+                KeyBinding::new("ctrl-p", HistoryPrev, Some("GlintApp")),
+                KeyBinding::new("alt-down", HistoryNext, Some("GlintApp")),
+                KeyBinding::new("ctrl-n", HistoryNext, Some("GlintApp")),
                 KeyBinding::new("cmd-o", OpenSelected, Some("GlintApp")),
                 KeyBinding::new("cmd-r", RevealInFinder, Some("GlintApp")),
                 KeyBinding::new("cmd-shift-c", CopySelectedPath, Some("GlintApp")),
@@ -1172,11 +1621,28 @@ fn main() {
             };
 
             let backend_for_win = Arc::clone(&backend);
+            let mac_events_for_win = Arc::clone(&mac_events);
             gpui_kit::open_window(window_options, cx, move |window, cx| {
                 window.set_window_title("Glint");
-                cx.new(|cx| GlintApp::new(Arc::clone(&backend_for_win), window, cx))
+                if !macos::is_driver_mode() {
+                    // Clicking red close button hides Glint to the menu bar so the live
+                    // 13M+ FSEvents index stays hot; use ⌘Q or Menu Bar → Quit to exit.
+                    window.on_window_should_close(cx, |_, _| {
+                        macos::hide_to_menubar();
+                        false
+                    });
+                }
+                cx.new(|cx| {
+                    GlintApp::new(
+                        Arc::clone(&backend_for_win),
+                        Arc::clone(&mac_events_for_win),
+                        window,
+                        cx,
+                    )
+                })
             })
             .detach_and_log_err(cx);
             cx.activate(true);
+            macos::show_and_focus();
         });
 }
