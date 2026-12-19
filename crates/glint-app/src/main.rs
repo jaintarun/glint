@@ -43,7 +43,7 @@ use gpui_kit::*;
 use crate::history::{HistoryEntry, SearchHistory, format_relative_time};
 use crate::macos::MacEvent;
 use crate::preview::{
-    CodeLang, PreviewContent, PreviewData, TokenKind, load_preview, tokenize_code_line,
+    CodeLang, PreviewContent, PreviewData, TokenKind, load_preview_with_page, tokenize_code_line,
 };
 use crate::theme::{apply_glint_theme, palette, tabular_nums};
 
@@ -55,6 +55,11 @@ actions!(
         ToggleFocus,
         ToggleHistory,
         TogglePreview,
+        PreviewZoomIn,
+        PreviewZoomOut,
+        PreviewZoomReset,
+        PreviewPrevPage,
+        PreviewNextPage,
         HistoryPrev,
         HistoryNext,
         OpenSelected,
@@ -64,6 +69,45 @@ actions!(
         ClearOrEscape,
     ]
 );
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PreviewZoom {
+    Fit,
+    Scale(f32),
+}
+
+impl PreviewZoom {
+    fn zoom_in(self) -> Self {
+        let cur = match self {
+            PreviewZoom::Fit => 1.0,
+            PreviewZoom::Scale(s) => s,
+        };
+        let next = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0]
+            .into_iter()
+            .find(|&step| step > cur + 0.01)
+            .unwrap_or(3.0);
+        PreviewZoom::Scale(next)
+    }
+
+    fn zoom_out(self) -> Self {
+        let cur = match self {
+            PreviewZoom::Fit => 1.0,
+            PreviewZoom::Scale(s) => s,
+        };
+        let next = [3.0, 2.5, 2.0, 1.5, 1.25, 1.0, 0.75, 0.5]
+            .into_iter()
+            .find(|&step| step < cur - 0.01)
+            .unwrap_or(0.5);
+        PreviewZoom::Scale(next)
+    }
+
+    fn label(self) -> String {
+        match self {
+            PreviewZoom::Fit => "Fit".to_string(),
+            PreviewZoom::Scale(s) => format!("{}%", (s * 100.0).round() as i32),
+        }
+    }
+}
 
 const PAGE_WINDOW: usize = 256;
 const HISTORY_VISIBLE_LIMIT: usize = 30;
@@ -519,6 +563,11 @@ struct GlintApp {
     preview_gen: u64,
     preview_loading_path: Option<String>,
     preview_data: Option<PreviewData>,
+    preview_zoom: PreviewZoom,
+    preview_pdf_page: usize,
+    preview_code_font_px: f32,
+    preview_code_wrap: bool,
+    preview_info_expanded: bool,
     suppress_select_close_history: bool,
     last_table_width_px: i32,
     search_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -710,6 +759,11 @@ impl GlintApp {
             preview_gen: 0,
             preview_loading_path: None,
             preview_data: None,
+            preview_zoom: PreviewZoom::Fit,
+            preview_pdf_page: 1,
+            preview_code_font_px: 12.0,
+            preview_code_wrap: false,
+            preview_info_expanded: false,
             suppress_select_close_history: false,
             last_table_width_px: 0,
             search_bounds: Rc::new(Cell::new(None)),
@@ -776,7 +830,73 @@ impl GlintApp {
         cx.notify();
     }
 
+    fn preview_zoom_in(&mut self, cx: &mut Context<Self>) {
+        if !self.preview_open {
+            return;
+        }
+        if matches!(
+            self.preview_data.as_ref().map(|d| &d.content),
+            Some(PreviewContent::Text { .. })
+        ) {
+            self.preview_code_font_px = (self.preview_code_font_px + 1.0).min(20.0);
+        } else {
+            self.preview_zoom = self.preview_zoom.zoom_in();
+        }
+        cx.notify();
+    }
+
+    fn preview_zoom_out(&mut self, cx: &mut Context<Self>) {
+        if !self.preview_open {
+            return;
+        }
+        if matches!(
+            self.preview_data.as_ref().map(|d| &d.content),
+            Some(PreviewContent::Text { .. })
+        ) {
+            self.preview_code_font_px = (self.preview_code_font_px - 1.0).max(10.0);
+        } else {
+            self.preview_zoom = self.preview_zoom.zoom_out();
+        }
+        cx.notify();
+    }
+
+    fn preview_zoom_reset(&mut self, cx: &mut Context<Self>) {
+        if !self.preview_open {
+            return;
+        }
+        if matches!(
+            self.preview_data.as_ref().map(|d| &d.content),
+            Some(PreviewContent::Text { .. })
+        ) {
+            self.preview_code_font_px = 12.0;
+        } else {
+            self.preview_zoom = PreviewZoom::Fit;
+        }
+        cx.notify();
+    }
+
+    fn preview_step_pdf_page(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.preview_open {
+            return;
+        }
+        let Some(PreviewContent::Pdf {
+            page, total_pages, ..
+        }) = self.preview_data.as_ref().map(|d| &d.content)
+        else {
+            return;
+        };
+        let next = (*page as isize + delta).clamp(1, *total_pages as isize) as usize;
+        if next != *page {
+            self.preview_pdf_page = next;
+            self.load_preview_async(true, cx);
+        }
+    }
+
     fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        self.load_preview_async(false, cx);
+    }
+
+    fn load_preview_async(&mut self, force_reload: bool, cx: &mut Context<Self>) {
         if !self.preview_open {
             return;
         }
@@ -786,12 +906,17 @@ impl GlintApp {
             self.preview_data = None;
             return;
         };
-        if self.preview_data.as_ref().map(|d| d.path.as_str()) == Some(path.as_str())
-            && self.preview_loading_path.is_none()
-        {
+
+        let same_path = self.preview_data.as_ref().map(|d| d.path.as_str()) == Some(path.as_str());
+        if !same_path {
+            // Reset per-file page & zoom cleanly when selecting a different file
+            self.preview_pdf_page = 1;
+            self.preview_zoom = PreviewZoom::Fit;
+        }
+        if !force_reload && same_path && self.preview_loading_path.is_none() {
             return;
         }
-        if self.preview_loading_path.as_deref() == Some(path.as_str()) {
+        if !force_reload && self.preview_loading_path.as_deref() == Some(path.as_str()) {
             return;
         }
 
@@ -799,11 +924,12 @@ impl GlintApp {
         let generation = self.preview_gen;
         self.preview_loading_path = Some(path.clone());
         let bg_path = path.clone();
+        let page = self.preview_pdf_page;
 
         cx.spawn(async move |this, cx| {
             let data = cx
                 .background_executor()
-                .spawn(async move { load_preview(&bg_path) })
+                .spawn(async move { load_preview_with_page(&bg_path, page) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if app.preview_gen == generation {
@@ -1082,74 +1208,413 @@ impl GlintApp {
                 .text_color(pal.file_icon)
         };
 
-        // Main preview body (image / code / folder / dataless / binary)
-        let body: AnyElement = match &data.content {
-            PreviewContent::Image {
-                path,
-                dimensions,
-                is_quicklook_thumb,
+        // Helper for compact format-toolbar control buttons (22px tall)
+        let ctrl_btn = |id: &'static str, label: &'static str, active: bool, disabled: bool| {
+            let txt = if disabled {
+                muted.opacity(0.4)
+            } else if active {
+                pal.active_toggle_fg
+            } else {
+                fg
+            };
+            div()
+                .id(id)
+                .test_support()
+                .role(Role::Button)
+                .aria_label(label)
+                .h(px(22.))
+                .px(px(6.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(!disabled, |el| el.cursor_pointer())
+                .bg(if active {
+                    pal.active_toggle_bg
+                } else {
+                    rgba(0x00000000).into()
+                })
+                .when(!disabled && !active, |el| {
+                    el.hover(move |s| s.bg(sec_hover))
+                        .active(move |s| s.bg(sec_active))
+                })
+                .text_size(px(11.))
+                .line_height(px(15.))
+                .font_weight(FontWeight::MEDIUM)
+                .font_features(tabular_nums())
+                .text_color(txt)
+        };
+
+        let zoom_state = self.preview_zoom;
+        let is_fit = matches!(zoom_state, PreviewZoom::Fit);
+        let is_100 = matches!(zoom_state, PreviewZoom::Scale(s) if (s - 1.0).abs() < 0.01);
+        let info_always_open = matches!(
+            data.content,
+            PreviewContent::Binary { .. } | PreviewContent::Dataless | PreviewContent::Error(_)
+        );
+        let show_full_info = info_always_open || self.preview_info_expanded;
+
+        // Format-specific controls bar (34px): PDF pagination + Zoom (Fit / 100% / +/-), Image Zoom, Code font/Wrap, Info toggle
+        let mut controls_left = h_flex().items_center().gap(px(4.));
+        let mut controls_right = h_flex().items_center().gap(px(4.));
+
+        match &data.content {
+            PreviewContent::Pdf {
+                page, total_pages, ..
             } => {
-                // Adaptive image stage height (160px..300px) so small icons don't float in a giant box
-                let stage_h: f32 = match dimensions {
-                    Some((w, h)) => {
-                        let max_dim = (*w).max(*h) as f32;
-                        if max_dim <= 160.0 {
-                            160.0
-                        } else {
-                            (max_dim.min(284.0) + 24.0).clamp(160.0, 300.0)
-                        }
-                    }
-                    None => 220.0,
-                };
-                let caption = match (dimensions, *is_quicklook_thumb) {
-                    (Some((w, h)), false) => format!("{w} × {h} px"),
-                    (Some((w, h)), true) => format!("Quick Look preview · {w} × {h} px"),
-                    (None, true) => "Quick Look preview".to_string(),
-                    (None, false) => "Image preview".to_string(),
-                };
-                v_flex()
-                    .w_full()
-                    .gap(px(8.))
+                let at_first = *page <= 1;
+                let at_last = *page >= *total_pages;
+                controls_left = controls_left
                     .child(
-                        div()
-                            .w_full()
-                            .h(px(stage_h))
-                            .p(px(12.))
-                            .rounded(px(8.))
-                            .bg(pal.image_stage_bg)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .overflow_hidden()
-                            .child(
-                                img(path.clone())
-                                    .max_w_full()
-                                    .max_h(px(stage_h - 24.0))
-                                    .object_fit(ObjectFit::Contain),
-                            ),
+                        ctrl_btn("prev-pdf-prev", "Previous Page", false, at_first)
+                            .tooltip(|w, cx| Tooltip::new("Previous Page (⌘[)").build(w, cx))
+                            .when(!at_first, |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
+                                    this.preview_step_pdf_page(-1, cx);
+                                }))
+                            })
+                            .child(Icon::new(IconName::ChevronLeft).size(px(13.))),
                     )
                     .child(
                         div()
+                            .px(px(4.))
                             .text_size(px(11.))
-                            .line_height(px(16.))
+                            .line_height(px(15.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_features(tabular_nums())
+                            .text_color(fg)
+                            .child(format!("{page} / {total_pages}")),
+                    )
+                    .child(
+                        ctrl_btn("prev-pdf-next", "Next Page", false, at_last)
+                            .tooltip(|w, cx| Tooltip::new("Next Page (⌘])").build(w, cx))
+                            .when(!at_last, |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
+                                    this.preview_step_pdf_page(1, cx);
+                                }))
+                            })
+                            .child(Icon::new(IconName::ChevronRight).size(px(13.))),
+                    );
+
+                controls_right = controls_right
+                    .child(
+                        ctrl_btn("prev-zoom-out", "Zoom Out", false, false)
+                            .tooltip(|w, cx| Tooltip::new("Zoom Out (⌘-)").build(w, cx))
+                            .on_click(cx.listener(|this, _, _, cx| this.preview_zoom_out(cx)))
+                            .child(Icon::new(IconName::Minus).size(px(12.))),
+                    )
+                    .child(
+                        ctrl_btn("prev-zoom-fit", "Fit", is_fit, false)
+                            .tooltip(|w, cx| Tooltip::new("Fit to Pane (⌘0)").build(w, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.preview_zoom = PreviewZoom::Fit;
+                                cx.notify();
+                            }))
+                            .child("Fit"),
+                    )
+                    .child(
+                        ctrl_btn("prev-zoom-100", "100%", !is_fit, false)
+                            .tooltip(|w, cx| Tooltip::new("Actual Size (100%)").build(w, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.preview_zoom = PreviewZoom::Scale(1.0);
+                                cx.notify();
+                            }))
+                            .child(if is_fit || is_100 {
+                                "100%".to_string()
+                            } else {
+                                zoom_state.label()
+                            }),
+                    )
+                    .child(
+                        ctrl_btn("prev-zoom-in", "Zoom In", false, false)
+                            .tooltip(|w, cx| Tooltip::new("Zoom In (⌘+)").build(w, cx))
+                            .on_click(cx.listener(|this, _, _, cx| this.preview_zoom_in(cx)))
+                            .child(Icon::new(IconName::Plus).size(px(12.))),
+                    );
+            }
+            PreviewContent::Image { dimensions, .. } => {
+                if let Some((w, h)) = dimensions {
+                    controls_left = controls_left.child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(15.))
                             .font_weight(FontWeight::NORMAL)
                             .font_features(tabular_nums())
                             .text_color(muted)
-                            .text_center()
-                            .child(caption),
+                            .child(format!("{w} × {h} px")),
+                    );
+                }
+                controls_right = controls_right
+                    .child(
+                        ctrl_btn("prev-zoom-out", "Zoom Out", false, false)
+                            .tooltip(|w, cx| Tooltip::new("Zoom Out (⌘-)").build(w, cx))
+                            .on_click(cx.listener(|this, _, _, cx| this.preview_zoom_out(cx)))
+                            .child(Icon::new(IconName::Minus).size(px(12.))),
                     )
-                    .into_any_element()
+                    .child(
+                        ctrl_btn("prev-zoom-fit", "Fit", is_fit, false)
+                            .tooltip(|w, cx| Tooltip::new("Fit to Pane (⌘0)").build(w, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.preview_zoom = PreviewZoom::Fit;
+                                cx.notify();
+                            }))
+                            .child("Fit"),
+                    )
+                    .child(
+                        ctrl_btn("prev-zoom-100", "100%", !is_fit, false)
+                            .tooltip(|w, cx| Tooltip::new("Actual Size (100%)").build(w, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.preview_zoom = PreviewZoom::Scale(1.0);
+                                cx.notify();
+                            }))
+                            .child(if is_fit || is_100 {
+                                "100%".to_string()
+                            } else {
+                                zoom_state.label()
+                            }),
+                    )
+                    .child(
+                        ctrl_btn("prev-zoom-in", "Zoom In", false, false)
+                            .tooltip(|w, cx| Tooltip::new("Zoom In (⌘+)").build(w, cx))
+                            .on_click(cx.listener(|this, _, _, cx| this.preview_zoom_in(cx)))
+                            .child(Icon::new(IconName::Plus).size(px(12.))),
+                    );
             }
             PreviewContent::Text {
                 lines,
                 lang,
                 truncated,
             } => {
-                // Borderless, horizontally scrollable code container so long lines are never clipped
+                let code_px = self.preview_code_font_px.round() as i32;
+                controls_left = controls_left.child(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(15.))
+                        .font_weight(FontWeight::NORMAL)
+                        .font_features(tabular_nums())
+                        .text_color(muted)
+                        .child(if *truncated {
+                            format!("{} · {}+ lines", lang.label(), lines.len())
+                        } else {
+                            format!("{} · {} lines", lang.label(), lines.len())
+                        }),
+                );
+                controls_right = controls_right
+                    .child(
+                        ctrl_btn("prev-font-dec", "Decrease Font Size", false, code_px <= 10)
+                            .tooltip(|w, cx| Tooltip::new("Smaller Text (⌘-)").build(w, cx))
+                            .on_click(cx.listener(|this, _, _, cx| this.preview_zoom_out(cx)))
+                            .child("A−"),
+                    )
+                    .child(
+                        div()
+                            .px(px(2.))
+                            .text_size(px(11.))
+                            .line_height(px(15.))
+                            .font_features(tabular_nums())
+                            .text_color(muted)
+                            .child(format!("{code_px}px")),
+                    )
+                    .child(
+                        ctrl_btn("prev-font-inc", "Increase Font Size", false, code_px >= 20)
+                            .tooltip(|w, cx| Tooltip::new("Larger Text (⌘+)").build(w, cx))
+                            .on_click(cx.listener(|this, _, _, cx| this.preview_zoom_in(cx)))
+                            .child("A+"),
+                    )
+                    .child(
+                        ctrl_btn("prev-code-wrap", "Wrap", self.preview_code_wrap, false)
+                            .tooltip(|w, cx| Tooltip::new("Toggle Line Wrapping").build(w, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.preview_code_wrap = !this.preview_code_wrap;
+                                cx.notify();
+                            }))
+                            .child("Wrap"),
+                    );
+            }
+            PreviewContent::Directory {
+                total_items,
+                capped,
+                entries,
+            } => {
+                let count_label = if *capped {
+                    format!("{total_items}+ items (first {})", entries.len())
+                } else if entries.len() < *total_items {
+                    format!("{total_items} items (first {})", entries.len())
+                } else if *total_items == 1 {
+                    "1 item".to_string()
+                } else {
+                    format!("{total_items} items")
+                };
+                controls_left = controls_left.child(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(15.))
+                        .font_weight(FontWeight::NORMAL)
+                        .font_features(tabular_nums())
+                        .text_color(muted)
+                        .child(count_label),
+                );
+            }
+            _ => {}
+        }
+
+        if !info_always_open {
+            controls_right = controls_right
+                .child(div().w(px(1.)).h(px(14.)).mx(px(2.)).bg(border))
+                .child(
+                    ctrl_btn("prev-toggle-info", "Info", self.preview_info_expanded, false)
+                        .tooltip(|w, cx| Tooltip::new("Toggle File Details").build(w, cx))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.preview_info_expanded = !this.preview_info_expanded;
+                            cx.notify();
+                        }))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(Icon::new(IconName::Info).size(px(12.)))
+                                .child("Info"),
+                        ),
+                );
+        }
+
+        // Full-bleed expanding preview stage (`flex_1().min_h_0().w_full()` — ZERO wasted space!)
+        let stage: AnyElement = match &data.content {
+            PreviewContent::Pdf {
+                image_path,
+                point_dims,
+                ..
+            } => match zoom_state {
+                PreviewZoom::Fit => div()
+                    .id("preview-pdf-fit")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p(px(10.))
+                    .bg(pal.image_stage_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .child(
+                        img(image_path.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .into_any_element(),
+                PreviewZoom::Scale(scale) => {
+                    let w = (point_dims.0 * scale).max(64.0);
+                    let h = (point_dims.1 * scale).max(64.0);
+                    div()
+                        .id("preview-pdf-zoom")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .bg(pal.image_stage_bg)
+                        .overflow_scroll()
+                        .child(
+                            div()
+                                .min_w_full()
+                                .min_h_full()
+                                .p(px(14.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .w(px(w))
+                                        .h(px(h))
+                                        .flex_shrink_0()
+                                        .shadow_md()
+                                        .bg(gpui::white())
+                                        .child(
+                                            img(image_path.clone())
+                                                .w(px(w))
+                                                .h(px(h))
+                                                .object_fit(ObjectFit::Contain),
+                                        ),
+                                ),
+                        )
+                        .into_any_element()
+                }
+            },
+            PreviewContent::Image {
+                path,
+                dimensions,
+                is_quicklook_thumb,
+            } => match zoom_state {
+                PreviewZoom::Fit => {
+                    // Fill the full canvas for photos/docs; cap tiny icons (<256px) at 2x so they stay crisp!
+                    let tiny_cap = match (dimensions, *is_quicklook_thumb) {
+                        (Some((w, h)), false) if (*w).max(*h) < 256 => {
+                            Some(((*w as f32 * 2.0).max(96.0), (*h as f32 * 2.0).max(96.0)))
+                        }
+                        _ => None,
+                    };
+                    div()
+                        .id("preview-img-fit")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .p(px(10.))
+                        .bg(pal.image_stage_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .overflow_hidden()
+                        .child(match tiny_cap {
+                            Some((cw, ch)) => img(path.clone())
+                                .max_w(px(cw))
+                                .max_h(px(ch))
+                                .object_fit(ObjectFit::Contain),
+                            None => img(path.clone())
+                                .size_full()
+                                .object_fit(ObjectFit::Contain),
+                        })
+                        .into_any_element()
+                }
+                PreviewZoom::Scale(scale) => {
+                    let (bw, bh) = dimensions
+                        .map(|(w, h)| (w as f32, h as f32))
+                        .unwrap_or((640.0, 640.0));
+                    let w = (bw * scale).max(32.0);
+                    let h = (bh * scale).max(32.0);
+                    div()
+                        .id("preview-img-zoom")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .bg(pal.image_stage_bg)
+                        .overflow_scroll()
+                        .child(
+                            div()
+                                .min_w_full()
+                                .min_h_full()
+                                .p(px(14.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    img(path.clone())
+                                        .w(px(w))
+                                        .h(px(h))
+                                        .flex_shrink_0()
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        )
+                        .into_any_element()
+                }
+            },
+            PreviewContent::Text { lines, lang, .. } => {
+                let code_px = self.preview_code_font_px;
+                let line_h = code_px + 6.0;
+                let num_px = (code_px - 1.0).max(9.0);
+                let wrap = self.preview_code_wrap;
+
                 let mut code_lines = v_flex()
-                    .min_w_full()
-                    .font_family("Menlo")
-                    .pb(px(6.));
+                    .w_full()
+                    .p(px(12.))
+                    .font_family("Menlo");
 
                 if lines.is_empty() {
                     code_lines = code_lines.child(
@@ -1168,23 +1633,24 @@ impl GlintApp {
                             h_flex()
                                 .gap(px(10.))
                                 .items_start()
+                                .when(wrap, |el| el.w_full())
                                 .child(
                                     div()
                                         .w(px(30.))
                                         .flex_shrink_0()
                                         .text_right()
-                                        .text_size(px(11.))
-                                        .line_height(px(18.))
+                                        .text_size(px(num_px))
+                                        .line_height(px(line_h))
                                         .font_weight(FontWeight::NORMAL)
                                         .text_color(pal.code_line_num)
                                         .child(format!("{}", idx + 1)),
                                 )
                                 .child(
                                     div()
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .text_size(px(12.))
-                                        .line_height(px(18.))
+                                        .when(wrap, |el| el.flex_1().min_w_0())
+                                        .when(!wrap, |el| el.flex_shrink_0().whitespace_nowrap())
+                                        .text_size(px(code_px))
+                                        .line_height(px(line_h))
                                         .font_weight(FontWeight::NORMAL)
                                         .text_color(fg)
                                         .child(styled),
@@ -1193,45 +1659,28 @@ impl GlintApp {
                     }
                 }
 
-                let mut wrapper = v_flex().w_full().gap(px(8.));
-                wrapper = wrapper.child(
-                    h_flex()
+                if wrap {
+                    div()
+                        .id("preview-code-wrap-scroll")
+                        .flex_1()
+                        .min_h_0()
                         .w_full()
-                        .items_center()
-                        .justify_between()
-                        .text_size(px(11.))
-                        .line_height(px(16.))
-                        .font_weight(FontWeight::NORMAL)
-                        .font_features(tabular_nums())
-                        .text_color(muted)
-                        .child(format!("{} · {} lines", lang.label(), lines.len()))
-                        .when(*truncated, |el| el.child("First 240 lines / 64 KB")),
-                );
-                wrapper
-                    .child(
-                        div()
-                            .id("preview-code-scroll-x")
-                            .w_full()
-                            .overflow_x_scrollbar()
-                            .child(code_lines),
-                    )
-                    .into_any_element()
-            }
-            PreviewContent::Directory {
-                total_items,
-                capped,
-                entries,
-            } => {
-                let count_label = if *capped {
-                    format!("{total_items}+ items (showing first {})", entries.len())
-                } else if entries.len() < *total_items {
-                    format!("{total_items} items (showing first {})", entries.len())
-                } else if *total_items == 1 {
-                    "1 item".to_string()
+                        .overflow_y_scrollbar()
+                        .child(code_lines)
+                        .into_any_element()
                 } else {
-                    format!("{total_items} items")
-                };
-                let mut list = v_flex().w_full();
+                    div()
+                        .id("preview-code-scroll-xy")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_scroll()
+                        .child(code_lines)
+                        .into_any_element()
+                }
+            }
+            PreviewContent::Directory { entries, .. } => {
+                let mut list = v_flex().w_full().p(px(12.));
                 if entries.is_empty() {
                     list = list.child(
                         div()
@@ -1290,28 +1739,23 @@ impl GlintApp {
                         );
                     }
                 }
-                v_flex()
+                div()
+                    .id("preview-dir-scroll")
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .line_height(px(16.))
-                            .font_weight(FontWeight::NORMAL)
-                            .font_features(tabular_nums())
-                            .text_color(muted)
-                            .child(count_label),
-                    )
+                    .overflow_y_scrollbar()
                     .child(list)
                     .into_any_element()
             }
             PreviewContent::Dataless => v_flex()
+                .flex_1()
+                .min_h_0()
                 .w_full()
-                .p(px(16.))
-                .gap(px(4.))
-                .rounded(px(8.))
-                .bg(pal.image_stage_bg)
+                .p(px(20.))
+                .gap(px(6.))
                 .items_center()
+                .justify_center()
                 .child(
                     div()
                         .text_size(px(13.))
@@ -1331,13 +1775,14 @@ impl GlintApp {
                 )
                 .into_any_element(),
             PreviewContent::Binary { kind } => v_flex()
+                .flex_1()
+                .min_h_0()
                 .w_full()
-                .p(px(16.))
-                .gap(px(4.))
-                .rounded(px(8.))
-                .bg(pal.image_stage_bg)
+                .p(px(20.))
+                .gap(px(6.))
                 .items_center()
-                .child(Icon::new(IconName::File).size(px(18.)).text_color(pal.file_icon))
+                .justify_center()
+                .child(Icon::new(IconName::File).size(px(22.)).text_color(pal.file_icon))
                 .child(
                     div()
                         .text_size(px(13.))
@@ -1355,16 +1800,21 @@ impl GlintApp {
                         .child("Press ⌘Y for macOS Quick Look or ⏎ to open"),
                 )
                 .into_any_element(),
-            PreviewContent::Error(err) => div()
+            PreviewContent::Error(err) => v_flex()
+                .flex_1()
+                .min_h_0()
                 .w_full()
-                .p(px(12.))
-                .rounded(px(8.))
-                .bg(pal.image_stage_bg)
-                .text_size(px(12.))
-                .line_height(px(17.))
-                .font_weight(FontWeight::NORMAL)
-                .text_color(muted)
-                .child(err.clone())
+                .p(px(20.))
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(muted)
+                        .child(err.clone()),
+                )
                 .into_any_element(),
         };
 
@@ -1372,6 +1822,16 @@ impl GlintApp {
             "—".to_string()
         } else {
             format!("{} ({} B)", format_size(data.size), format_number(data.size as usize))
+        };
+        let compact_meta = if data.is_dir {
+            format!("Modified {} · {}", format_timestamp(data.mtime), data.mode_str)
+        } else {
+            format!(
+                "{} · {} · {}",
+                format_size(data.size),
+                format_timestamp(data.mtime),
+                data.mode_str
+            )
         };
 
         let meta_row = |id: &'static str,
@@ -1460,6 +1920,7 @@ impl GlintApp {
                     .px(px(14.))
                     .gap(px(8.))
                     .items_center()
+                    .flex_shrink_0()
                     .bg(bar_bg)
                     .border_b_1()
                     .border_color(border)
@@ -1509,44 +1970,71 @@ impl GlintApp {
                             })),
                     ),
             )
-            // Scrollable Preview Body + Metadata (14px inset)
-            .child(
-                div()
-                    .id("preview-scroll")
-                    .flex_1()
+            // Format Controls Bar (32px: PDF page nav, Zoom Fit/100%/+/-, Code size/Wrap, Info toggle)
+            .when(!info_always_open, |pane| {
+                pane.child(
+                    h_flex()
+                        .w_full()
+                        .h(px(32.))
+                        .px(px(10.))
+                        .items_center()
+                        .justify_between()
+                        .flex_shrink_0()
+                        .bg(bg)
+                        .border_b_1()
+                        .border_color(border)
+                        .child(controls_left)
+                        .child(controls_right),
+                )
+            })
+            // Full-Space Preview Stage (takes 100% of remaining vertical & horizontal space!)
+            .child(stage)
+            // Collapsible Full Metadata Drawer OR sleek 26px single-line metadata summary
+            .child(if show_full_info {
+                v_flex()
                     .w_full()
-                    .overflow_y_scrollbar()
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .p(px(14.))
-                            .gap(px(14.))
-                            .child(body)
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .pt(px(12.))
-                                    .gap(px(6.))
-                                    .border_t_1()
-                                    .border_color(border)
-                                    .child(meta_row("meta-size", "Size", size_display, true, false, false))
-                                    .child(meta_row("meta-mtime", "Modified", format_timestamp(data.mtime), true, false, false))
-                                    .child(meta_row("meta-ctime", "Created", format_timestamp(data.ctime), true, false, false))
-                                    .child(meta_row("meta-mode", "Permissions", data.mode_str.clone(), false, true, false))
-                                    .child(meta_row("meta-loc", "Location", data.dir_path.clone(), false, false, true))
-                                    .when(data.symlink_target.is_some(), |el| {
-                                        el.child(meta_row(
-                                            "meta-target",
-                                            "Target",
-                                            data.symlink_target.clone().unwrap_or_default(),
-                                            false,
-                                            false,
-                                            true,
-                                        ))
-                                    }),
-                            ),
-                    ),
-            )
+                    .flex_shrink_0()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .gap(px(5.))
+                    .bg(bg)
+                    .border_t_1()
+                    .border_color(border)
+                    .child(meta_row("meta-size", "Size", size_display, true, false, false))
+                    .child(meta_row("meta-mtime", "Modified", format_timestamp(data.mtime), true, false, false))
+                    .child(meta_row("meta-ctime", "Created", format_timestamp(data.ctime), true, false, false))
+                    .child(meta_row("meta-mode", "Permissions", data.mode_str.clone(), false, true, false))
+                    .child(meta_row("meta-loc", "Location", data.dir_path.clone(), false, false, true))
+                    .when(data.symlink_target.is_some(), |el| {
+                        el.child(meta_row(
+                            "meta-target",
+                            "Target",
+                            data.symlink_target.clone().unwrap_or_default(),
+                            false,
+                            false,
+                            true,
+                        ))
+                    })
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .w_full()
+                    .h(px(26.))
+                    .px(px(14.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .bg(bg)
+                    .border_t_1()
+                    .border_color(border)
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .font_weight(FontWeight::NORMAL)
+                    .font_features(tabular_nums())
+                    .text_color(muted)
+                    .child(compact_meta)
+                    .into_any_element()
+            })
             // Quick Action Footer (40px): solid macOS blue Open + uniform neutral actions
             .child(
                 h_flex()
@@ -1660,7 +2148,8 @@ impl Render for GlintApp {
         let sec_active = theme.secondary_active;
         let input_focused = self.input_state.read(cx).focus_handle(cx).is_focused(window);
         let viewport_w: f32 = window.viewport_size().width.into();
-        let default_preview_w = (viewport_w * 0.32).clamp(340.0, 440.0);
+        let default_preview_w = (viewport_w * 0.38).clamp(380.0, 680.0);
+        let max_preview_w = (viewport_w * 0.72).max(700.0);
 
         let history_items = if self.history_open {
             self.visible_history()
@@ -1812,6 +2301,21 @@ impl Render for GlintApp {
             }))
             .on_action(cx.listener(|this, _: &TogglePreview, _, cx| {
                 this.toggle_preview(cx);
+            }))
+            .on_action(cx.listener(|this, _: &PreviewZoomIn, _, cx| {
+                this.preview_zoom_in(cx);
+            }))
+            .on_action(cx.listener(|this, _: &PreviewZoomOut, _, cx| {
+                this.preview_zoom_out(cx);
+            }))
+            .on_action(cx.listener(|this, _: &PreviewZoomReset, _, cx| {
+                this.preview_zoom_reset(cx);
+            }))
+            .on_action(cx.listener(|this, _: &PreviewPrevPage, _, cx| {
+                this.preview_step_pdf_page(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PreviewNextPage, _, cx| {
+                this.preview_step_pdf_page(1, cx);
             }))
             .on_action(cx.listener(|this, _: &HistoryPrev, window, cx| {
                 this.step_history(-1, window, cx);
@@ -2067,7 +2571,7 @@ impl Render for GlintApp {
                             .child(
                                 resizable_panel()
                                     .size(px(default_preview_w))
-                                    .size_range(px(300.)..px(700.))
+                                    .size_range(px(300.)..px(max_preview_w))
                                     .child(preview_el),
                             )
                             .into_any_element()
@@ -2706,6 +3210,12 @@ fn main() {
                 KeyBinding::new("cmd-shift-h", ToggleHistory, Some("GlintApp")),
                 KeyBinding::new("cmd-p", TogglePreview, Some("GlintApp")),
                 KeyBinding::new("alt-p", TogglePreview, Some("GlintApp")),
+                KeyBinding::new("cmd-=", PreviewZoomIn, Some("GlintApp")),
+                KeyBinding::new("cmd-+", PreviewZoomIn, Some("GlintApp")),
+                KeyBinding::new("cmd--", PreviewZoomOut, Some("GlintApp")),
+                KeyBinding::new("cmd-0", PreviewZoomReset, Some("GlintApp")),
+                KeyBinding::new("cmd-[", PreviewPrevPage, Some("GlintApp")),
+                KeyBinding::new("cmd-]", PreviewNextPage, Some("GlintApp")),
                 KeyBinding::new("alt-up", HistoryPrev, Some("GlintApp")),
                 KeyBinding::new("ctrl-p", HistoryPrev, Some("GlintApp")),
                 KeyBinding::new("alt-down", HistoryNext, Some("GlintApp")),

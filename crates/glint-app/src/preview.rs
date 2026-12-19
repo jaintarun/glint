@@ -84,6 +84,12 @@ pub enum PreviewContent {
         dimensions: Option<(u32, u32)>,
         is_quicklook_thumb: bool,
     },
+    Pdf {
+        image_path: PathBuf,
+        page: usize,
+        total_pages: usize,
+        point_dims: (f32, f32),
+    },
     Directory {
         total_items: usize,
         capped: bool,
@@ -111,7 +117,12 @@ pub struct PreviewData {
     pub content: PreviewContent,
 }
 
+#[cfg(test)]
 pub fn load_preview(path_str: &str) -> PreviewData {
+    load_preview_with_page(path_str, 1)
+}
+
+pub fn load_preview_with_page(path_str: &str, pdf_page: usize) -> PreviewData {
     let path = Path::new(path_str);
     let filename = path
         .file_name()
@@ -207,6 +218,20 @@ pub fn load_preview(path_str: &str) -> PreviewData {
     } else if !is_reg {
         PreviewContent::Binary {
             kind: "Special filesystem object".to_string(),
+        }
+    } else if ext_lower == "pdf" {
+        if let Some(pdf_content) = render_pdf_page(path, pdf_page.max(1), mtime, size) {
+            pdf_content
+        } else if let Some((thumb_path, dims)) = generate_quicklook_thumbnail(path, mtime, size) {
+            PreviewContent::Image {
+                path: thumb_path,
+                dimensions: dims,
+                is_quicklook_thumb: true,
+            }
+        } else {
+            PreviewContent::Binary {
+                kind: "PDF document".to_string(),
+            }
         }
     } else if is_direct_gpu_image(&ext_lower) {
         let dims = sniff_image_dimensions(path, &ext_lower);
@@ -500,11 +525,12 @@ fn generate_quicklook_thumbnail(
         let _ = fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700));
     }
     let key = fnv1a_64(&[
+        b"ql1600",
         path.as_os_str().as_bytes(),
         &mtime.to_le_bytes(),
         &size.to_le_bytes(),
     ]);
-    let cached = cache_dir.join(format!("{key:016x}.png"));
+    let cached = cache_dir.join(format!("ql1600_{key:016x}.png"));
     if cached.exists() {
         let dims = sniff_image_dimensions(&cached, "png");
         return Some((cached, dims));
@@ -516,7 +542,7 @@ fn generate_quicklook_thumbnail(
     let status = Command::new("qlmanage")
         .arg("-t")
         .arg("-s")
-        .arg("640")
+        .arg("1600")
         .arg("-o")
         .arg(&tmp_dir)
         .arg(path)
@@ -548,6 +574,288 @@ fn generate_quicklook_thumbnail(
         let dims = sniff_image_dimensions(&p, "png");
         (p, dims)
     })
+}
+
+// --- Native macOS CoreGraphics + ImageIO high-DPI multi-page PDF renderer ---
+
+#[cfg(target_os = "macos")]
+fn render_pdf_page(
+    path: &Path,
+    requested_page: usize,
+    mtime: i64,
+    size: u64,
+) -> Option<PreviewContent> {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const PDF_MAX_RASTER_PX: f64 = 1800.0;
+    const K_CG_PDF_MEDIA_BOX: i32 = 0;
+    const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+    const K_CG_INTERPOLATION_HIGH: i32 = 3;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGAffineTransform {
+        a: f64,
+        b: f64,
+        c: f64,
+        d: f64,
+        tx: f64,
+        ty: f64,
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: *const c_void,
+            buffer: *const u8,
+            buf_len: isize,
+            is_directory: bool,
+        ) -> *const c_void;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const std::ffi::c_char,
+            encoding: u32,
+        ) -> *const c_void;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGPDFDocumentCreateWithURL(url: *const c_void) -> *mut c_void;
+        fn CGPDFDocumentRelease(document: *mut c_void);
+        fn CGPDFDocumentGetNumberOfPages(document: *mut c_void) -> usize;
+        fn CGPDFDocumentGetPage(document: *mut c_void, page_number: usize) -> *mut c_void;
+        fn CGPDFPageGetBoxRect(page: *mut c_void, box_type: i32) -> CGRect;
+        fn CGPDFPageGetRotationAngle(page: *mut c_void) -> i32;
+        fn CGPDFPageGetDrawingTransform(
+            page: *mut c_void,
+            box_type: i32,
+            rect: CGRect,
+            rotate: i32,
+            preserve_aspect_ratio: bool,
+        ) -> CGAffineTransform;
+        fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+        fn CGColorSpaceRelease(space: *mut c_void);
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: *mut c_void,
+            bitmap_info: u32,
+        ) -> *mut c_void;
+        fn CGContextRelease(c: *mut c_void);
+        fn CGContextSetRGBFillColor(c: *mut c_void, r: f64, g: f64, b: f64, a: f64);
+        fn CGContextFillRect(c: *mut c_void, rect: CGRect);
+        fn CGContextConcatCTM(c: *mut c_void, transform: CGAffineTransform);
+        fn CGContextSetInterpolationQuality(c: *mut c_void, quality: i32);
+        fn CGContextDrawPDFPage(c: *mut c_void, page: *mut c_void);
+        fn CGBitmapContextCreateImage(c: *mut c_void) -> *mut c_void;
+        fn CGImageRelease(image: *mut c_void);
+    }
+
+    #[link(name = "ImageIO", kind = "framework")]
+    unsafe extern "C" {
+        fn CGImageDestinationCreateWithURL(
+            url: *const c_void,
+            type_uti: *const c_void,
+            count: usize,
+            options: *const c_void,
+        ) -> *mut c_void;
+        fn CGImageDestinationAddImage(
+            dest: *mut c_void,
+            image: *mut c_void,
+            properties: *const c_void,
+        );
+        fn CGImageDestinationFinalize(dest: *mut c_void) -> bool;
+    }
+
+    let path_bytes = path.as_os_str().as_bytes();
+    unsafe {
+        let cf_url = CFURLCreateFromFileSystemRepresentation(
+            ptr::null(),
+            path_bytes.as_ptr(),
+            path_bytes.len() as isize,
+            false,
+        );
+        if cf_url.is_null() {
+            return None;
+        }
+        let doc = CGPDFDocumentCreateWithURL(cf_url);
+        CFRelease(cf_url);
+        if doc.is_null() {
+            return None;
+        }
+
+        let total_pages = CGPDFDocumentGetNumberOfPages(doc);
+        if total_pages == 0 {
+            CGPDFDocumentRelease(doc);
+            return None;
+        }
+        let page_num = requested_page.clamp(1, total_pages);
+        let page = CGPDFDocumentGetPage(doc, page_num);
+        if page.is_null() {
+            CGPDFDocumentRelease(doc);
+            return None;
+        }
+
+        let raw_box = CGPDFPageGetBoxRect(page, K_CG_PDF_MEDIA_BOX);
+        let rot = CGPDFPageGetRotationAngle(page).rem_euclid(360);
+        let (pt_w, pt_h) = if rot == 90 || rot == 270 {
+            (raw_box.size.height.abs(), raw_box.size.width.abs())
+        } else {
+            (raw_box.size.width.abs(), raw_box.size.height.abs())
+        };
+        if pt_w < 1.0 || pt_h < 1.0 {
+            CGPDFDocumentRelease(doc);
+            return None;
+        }
+
+        // Rasterize up to 1800px on longest side (crisp Retina 2x even when zoomed to 200%!)
+        let scale = (PDF_MAX_RASTER_PX / pt_w.max(pt_h)).clamp(1.0, 3.0);
+        let px_w = (pt_w * scale).round().max(1.0) as usize;
+        let px_h = (pt_h * scale).round().max(1.0) as usize;
+
+        let cache_dir = thumb_cache_dir();
+        if !cache_dir.exists() {
+            let _ = fs::create_dir_all(&cache_dir);
+            let _ = fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700));
+        }
+        let key = fnv1a_64(&[
+            b"cgpdf1800",
+            path_bytes,
+            &mtime.to_le_bytes(),
+            &size.to_le_bytes(),
+            &(page_num as u64).to_le_bytes(),
+        ]);
+        let cached = cache_dir.join(format!("pdf_{key:016x}.png"));
+        if cached.exists() {
+            CGPDFDocumentRelease(doc);
+            return Some(PreviewContent::Pdf {
+                image_path: cached,
+                page: page_num,
+                total_pages,
+                point_dims: (pt_w as f32, pt_h as f32),
+            });
+        }
+
+        let color_space = CGColorSpaceCreateDeviceRGB();
+        if color_space.is_null() {
+            CGPDFDocumentRelease(doc);
+            return None;
+        }
+        let ctx = CGBitmapContextCreate(
+            ptr::null_mut(),
+            px_w,
+            px_h,
+            8,
+            px_w * 4,
+            color_space,
+            K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+        );
+        CGColorSpaceRelease(color_space);
+        if ctx.is_null() {
+            CGPDFDocumentRelease(doc);
+            return None;
+        }
+
+        let dest_rect = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: px_w as f64,
+                height: px_h as f64,
+            },
+        };
+        // Crisp white paper background
+        CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+        CGContextFillRect(ctx, dest_rect);
+        CGContextSetInterpolationQuality(ctx, K_CG_INTERPOLATION_HIGH);
+
+        let transform =
+            CGPDFPageGetDrawingTransform(page, K_CG_PDF_MEDIA_BOX, dest_rect, 0, true);
+        CGContextConcatCTM(ctx, transform);
+        CGContextDrawPDFPage(ctx, page);
+
+        let cg_img = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        CGPDFDocumentRelease(doc);
+        if cg_img.is_null() {
+            return None;
+        }
+
+        // Write atomically via temp file + rename so partially written PNGs are never read
+        let tmp_path = cache_dir.join(format!("pdf_tmp_{}_{key:016x}.png", std::process::id()));
+        let tmp_bytes = tmp_path.as_os_str().as_bytes();
+        let out_url = CFURLCreateFromFileSystemRepresentation(
+            ptr::null(),
+            tmp_bytes.as_ptr(),
+            tmp_bytes.len() as isize,
+            false,
+        );
+        let png_uti = CFStringCreateWithCString(
+            ptr::null(),
+            c"public.png".as_ptr(),
+            0x0800_0100, // kCFStringEncodingUTF8
+        );
+        let mut ok = false;
+        if !out_url.is_null() && !png_uti.is_null() {
+            let dest = CGImageDestinationCreateWithURL(out_url, png_uti, 1, ptr::null());
+            if !dest.is_null() {
+                CGImageDestinationAddImage(dest, cg_img, ptr::null());
+                ok = CGImageDestinationFinalize(dest);
+                CFRelease(dest as *const c_void);
+            }
+        }
+        if !png_uti.is_null() {
+            CFRelease(png_uti);
+        }
+        if !out_url.is_null() {
+            CFRelease(out_url);
+        }
+        CGImageRelease(cg_img);
+
+        if ok && fs::rename(&tmp_path, &cached).is_ok() {
+            Some(PreviewContent::Pdf {
+                image_path: cached,
+                page: page_num,
+                total_pages,
+                point_dims: (pt_w as f32, pt_h as f32),
+            })
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn render_pdf_page(
+    _path: &Path,
+    _requested_page: usize,
+    _mtime: i64,
+    _size: u64,
+) -> Option<PreviewContent> {
+    None
 }
 
 /// Fast zero-decode image header sniff for PNG, GIF, and JPEG dimensions.

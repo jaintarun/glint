@@ -57,7 +57,9 @@ cargo build --release -p glint-cli
 | `⌥Space` *(global)* | Summon or hide Glint from any macOS app (override via `GLINT_HOTKEY=cmd+shift+space` or `ctrl+space`) |
 | `⌘F` | Focus search bar |
 | `⌘⇧H` | Toggle Search History dropdown |
-| `⌘P` / `⌥P` | Toggle resizable built-in Preview Pane |
+| `⌘P` / `⌥P` | Toggle resizable built-in Preview Pane (high-DPI multi-page PDF, images, code, folders) |
+| `⌘+` / `⌘-` / `⌘0` | Zoom in / zoom out / Fit (or adjust code font size) in Preview Pane |
+| `⌘[` / `⌘]` | Previous / next page for multi-page PDFs in Preview Pane |
 | `⌥↑` / `⌥↓` *(or `⌃P` / `⌃N`)* | Open & navigate Search History (`⏎` to apply) |
 | `Tab` | Switch focus between search bar and results table |
 | `⏎` / `⌘O` / Double-click | Open selected file or folder |
