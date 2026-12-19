@@ -8,9 +8,12 @@ extern crate gpui_kit as gpui;
 mod history;
 mod macos;
 mod preview;
+mod theme;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -25,19 +28,24 @@ use gpui_kit::assets::Assets;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::table::{
     Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
 };
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, Theme, ThemeMode, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, Size as ComponentSize, Theme, ThemeMode,
+    ThemeStyled as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::history::{HistoryEntry, SearchHistory, format_relative_time};
 use crate::macos::MacEvent;
-use crate::preview::{CodeLang, PreviewContent, PreviewData, TokenKind, load_preview, tokenize_code_line};
+use crate::preview::{
+    CodeLang, PreviewContent, PreviewData, TokenKind, load_preview, tokenize_code_line,
+};
+use crate::theme::{apply_glint_theme, palette, tabular_nums};
 
 actions!(
     glint,
@@ -58,7 +66,7 @@ actions!(
 );
 
 const PAGE_WINDOW: usize = 256;
-const HISTORY_VISIBLE_LIMIT: usize = 12;
+const HISTORY_VISIBLE_LIMIT: usize = 30;
 const HISTORY_SETTLE_DELAY: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,17 +156,17 @@ impl GlintTableDelegate {
                 .min_width(px(140.))
                 .sortable(),
             Column::new("path", "Path")
-                .width(px(520.))
+                .width(px(592.))
                 .min_width(px(180.))
                 .sort(ColumnSort::Ascending),
             Column::new("size", "Size")
-                .width(px(105.))
-                .min_width(px(75.))
+                .width(px(90.))
+                .min_width(px(72.))
                 .text_right()
                 .sortable(),
             Column::new("mtime", "Date Modified")
-                .width(px(155.))
-                .min_width(px(120.))
+                .width(px(148.))
+                .min_width(px(124.))
                 .text_right()
                 .sortable(),
         ];
@@ -172,6 +180,13 @@ impl GlintTableDelegate {
             cache_rows: Vec::new(),
             on_sort_changed: Box::new(on_sort_changed),
         }
+    }
+
+    fn set_column_widths(&mut self, name_w: f32, path_w: f32, size_w: f32, mtime_w: f32) {
+        self.columns[0].width = px(name_w);
+        self.columns[1].width = px(path_w);
+        self.columns[2].width = px(size_w);
+        self.columns[3].width = px(mtime_w);
     }
 
     fn set_results(
@@ -288,6 +303,36 @@ impl TableDelegate for GlintTableDelegate {
         cx.notify();
     }
 
+    fn render_th(
+        &mut self,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let active = matches!(
+            (col_ix, self.sort.key),
+            (0, SortKey::Name) | (1, SortKey::Path) | (2, SortKey::Size) | (3, SortKey::Mtime)
+        );
+        let is_right = matches!(col_ix, 2 | 3);
+        div()
+            .w_full()
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(if active {
+                theme.foreground
+            } else {
+                theme.table_head_foreground
+            })
+            .when(is_right, |el| el.text_right())
+            .child(self.columns[col_ix].name.clone())
+    }
+
     fn render_td(
         &mut self,
         row_ix: usize,
@@ -296,68 +341,87 @@ impl TableDelegate for GlintTableDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let theme = cx.theme();
+        let pal = palette(theme.mode.is_dark());
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
-        let accent = theme.primary;
-        let hl_bg = theme.primary.opacity(0.18);
 
         let Some(row) = self.get_row(row_ix).cloned() else {
             return div().into_any_element();
         };
 
         match col_ix {
-            // Column 0: Folder/File icon + Filename with UTF-16 highlight spans
+            // Column 0: macOS blue folder / muted file icon + Filename (13/18) + amber match highlight
             0 => {
-                let icon_name = if row.is_dir {
-                    IconName::Folder
+                let icon_el = if row.is_dir {
+                    Icon::new(IconName::Folder)
+                        .size(px(15.))
+                        .text_color(pal.folder_icon)
                 } else {
-                    IconName::File
+                    Icon::new(IconName::File)
+                        .size(px(14.))
+                        .text_color(pal.file_icon)
                 };
-                let icon_color = if row.is_dir { accent } else { muted };
                 let name_color = if row.is_hidden { muted } else { fg };
+                let name_weight = if row.is_dir {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                };
                 let styled = build_highlighted_text(
                     &row.filename,
                     &row.filename_highlights,
-                    accent,
-                    hl_bg,
+                    pal.match_name_fg,
+                    Some(pal.match_name_bg),
+                    FontWeight::SEMIBOLD,
                 );
+                let full_name_tip = row.filename.clone();
                 h_flex()
+                    .id(("cell-name", row_ix))
                     .w_full()
                     .items_center()
-                    .gap_2()
+                    .gap(px(7.))
                     .overflow_hidden()
-                    .child(Icon::new(icon_name).small().text_color(icon_color))
+                    .tooltip(move |window, cx| Tooltip::new(full_name_tip.clone()).build(window, cx))
+                    .child(icon_el)
                     .child(
                         div()
                             .flex_1()
                             .overflow_hidden()
-                            .text_ellipsis()
+                            .text_ellipsis_middle()
                             .whitespace_nowrap()
-                            .text_sm()
+                            .text_size(px(13.))
+                            .line_height(px(18.))
+                            .font_weight(name_weight)
                             .text_color(name_color)
                             .child(styled),
                     )
                     .into_any_element()
             }
-            // Column 1: Directory Path with highlight spans
+            // Column 1: Directory Path (12/17 NORMAL) with amber foreground match (no background block!)
             1 => {
+                let full_dir_tip = row.dir_path.clone();
                 let styled = build_highlighted_text(
                     &row.dir_path,
                     &row.dir_path_highlights,
-                    accent,
-                    hl_bg,
+                    pal.match_path_fg,
+                    None,
+                    FontWeight::MEDIUM,
                 );
                 div()
+                    .id(("cell-path", row_ix))
                     .w_full()
                     .overflow_hidden()
-                    .text_ellipsis()
+                    .text_ellipsis_middle()
                     .whitespace_nowrap()
-                    .text_sm()
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(muted)
+                    .tooltip(move |window, cx| Tooltip::new(full_dir_tip.clone()).build(window, cx))
                     .child(styled)
                     .into_any_element()
             }
-            // Column 2: Human-readable Size
+            // Column 2: Human-readable Size (12/17 NORMAL, tabular numerals)
             2 => {
                 let s = if row.is_dir {
                     "—".to_string()
@@ -367,16 +431,22 @@ impl TableDelegate for GlintTableDelegate {
                 div()
                     .w_full()
                     .text_right()
-                    .text_sm()
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .font_weight(FontWeight::NORMAL)
+                    .font_features(tabular_nums())
                     .text_color(muted)
                     .child(s)
                     .into_any_element()
             }
-            // Column 3: Local Date Modified
+            // Column 3: Local Date Modified (12/17 NORMAL, tabular numerals)
             3 => div()
                 .w_full()
                 .text_right()
-                .text_sm()
+                .text_size(px(12.))
+                .line_height(px(17.))
+                .font_weight(FontWeight::NORMAL)
+                .font_features(tabular_nums())
                 .text_color(muted)
                 .child(format_timestamp(row.mtime))
                 .into_any_element(),
@@ -407,12 +477,17 @@ struct GlintApp {
     history: SearchHistory,
     history_open: bool,
     history_selected: usize,
+    history_scroll: ScrollHandle,
     last_input_change: Option<Instant>,
     last_recorded_sig: Option<(String, bool, bool, ScopeFilter)>,
     preview_open: bool,
     preview_gen: u64,
     preview_loading_path: Option<String>,
     preview_data: Option<PreviewData>,
+    suppress_select_close_history: bool,
+    last_table_width_px: i32,
+    search_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    table_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     mac_events: Arc<Mutex<Receiver<MacEvent>>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -425,11 +500,7 @@ impl GlintApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let input_state = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(format!(
-                    "Search files… ({} summon · ⌘⇧H history · e.g. Contents/Resources .nib)",
-                    macos::hotkey_display_label()
-                ))
+            InputState::new(window, cx).placeholder("Search files and folders…")
         });
 
         let sort_spec = Arc::new(Mutex::new(SortSpec::default()));
@@ -477,9 +548,14 @@ impl GlintApp {
 
         // Table selection & double-click subscription
         subscriptions.push(cx.subscribe_in(&table_state, window, {
-            move |this, table, ev: &TableEvent, _window, cx| match ev {
+            move |this, table, ev: &TableEvent, window, cx| match ev {
                 TableEvent::SelectRow(ix) => {
-                    this.history_open = false;
+                    if !this.suppress_select_close_history
+                        && !this.input_state.read(cx).focus_handle(cx).is_focused(window)
+                    {
+                        this.history_open = false;
+                    }
+                    this.suppress_select_close_history = false;
                     this.selected_row = Some(*ix);
                     this.selected_path = table.update(cx, |t, _| t.delegate_mut().full_path_at(*ix));
                     this.refresh_preview(cx);
@@ -592,17 +668,69 @@ impl GlintApp {
             history: SearchHistory::load_default(),
             history_open: false,
             history_selected: 0,
+            history_scroll: ScrollHandle::new(),
             last_input_change: None,
             last_recorded_sig: None,
             preview_open: false,
             preview_gen: 0,
             preview_loading_path: None,
             preview_data: None,
+            suppress_select_close_history: false,
+            last_table_width_px: 0,
+            search_bounds: Rc::new(Cell::new(None)),
+            table_bounds: Rc::new(Cell::new(None)),
             mac_events,
             _subscriptions: subscriptions,
         };
         app.run_search(cx);
         app
+    }
+
+    fn sync_responsive_columns(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // Prefer actual measured split table width (updates live during manual divider drags!)
+        let avail: f32 = if let Some(b) = self.table_bounds.get() {
+            let w: f32 = b.size.width.into();
+            if w > 200.0 {
+                w
+            } else {
+                let viewport_w: f32 = window.viewport_size().width.into();
+                let preview_w = if self.preview_open {
+                    (viewport_w * 0.32).clamp(340.0, 440.0)
+                } else {
+                    0.0
+                };
+                (viewport_w - preview_w).max(520.0)
+            }
+        } else {
+            let viewport_w: f32 = window.viewport_size().width.into();
+            let preview_w = if self.preview_open {
+                (viewport_w * 0.32).clamp(340.0, 440.0)
+            } else {
+                0.0
+            };
+            (viewport_w - preview_w).max(520.0)
+        };
+        let bucket = (avail / 8.0).round() as i32;
+        if bucket == self.last_table_width_px {
+            return;
+        }
+        self.last_table_width_px = bucket;
+
+        let (name_w, size_w, mtime_w) = if avail >= 1050.0 {
+            (330.0, 90.0, 148.0)
+        } else if avail >= 820.0 {
+            (240.0, 84.0, 144.0)
+        } else {
+            (210.0, 82.0, 140.0)
+        };
+        let path_w = (avail - name_w - size_w - mtime_w - 8.0).max(160.0);
+
+        self.table_state.update(cx, |table, cx| {
+            table
+                .delegate_mut()
+                .set_column_widths(name_w, path_w, size_w, mtime_w);
+            table.refresh(cx);
+        });
     }
 
     fn toggle_preview(&mut self, cx: &mut Context<Self>) {
@@ -727,8 +855,28 @@ impl GlintApp {
             let len = items.len() as isize;
             self.history_selected = (self.history_selected as isize + delta).rem_euclid(len) as usize;
         }
+        self.scroll_selected_history_into_view();
         self.input_state.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
+    }
+
+    fn scroll_selected_history_into_view(&self) {
+        const ROW_H: f32 = 34.0;
+        const PAD_Y: f32 = 4.0;
+        const VIEW_H: f32 = 280.0;
+        let row_top = PAD_Y + (self.history_selected as f32) * ROW_H;
+        let row_bottom = row_top + ROW_H;
+        let cur_y = (-f32::from(self.history_scroll.offset().y)).max(0.0);
+        let new_y = if row_top < cur_y + PAD_Y {
+            (row_top - PAD_Y).max(0.0)
+        } else if row_bottom > cur_y + VIEW_H - PAD_Y {
+            (row_bottom - VIEW_H + PAD_Y).max(0.0)
+        } else {
+            cur_y
+        };
+        if (new_y - cur_y).abs() > 0.5 {
+            self.history_scroll.set_offset(point(px(0.), px(-new_y)));
+        }
     }
 
     fn effective_query(&self) -> String {
@@ -778,15 +926,22 @@ impl GlintApp {
                     table.refresh(cx);
                 });
 
-                // Default selection to row 0 if results exist
+                // Synchronize visual selection in TableState with row 0 (without closing History)
                 if hits > 0 {
                     self.selected_row = Some(0);
                     self.selected_path = self
                         .table_state
                         .update(cx, |t, _| t.delegate_mut().full_path_at(0));
+                    self.suppress_select_close_history = true;
+                    self.table_state.update(cx, |table, cx| {
+                        table.set_selected_row(0, cx);
+                    });
                 } else {
                     self.selected_row = None;
                     self.selected_path = None;
+                    self.table_state.update(cx, |table, cx| {
+                        table.clear_selection(cx);
+                    });
                 }
                 self.refresh_preview(cx);
             }
@@ -842,13 +997,19 @@ impl GlintApp {
 
     fn render_preview_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let pal = palette(is_dark);
         let bg = theme.background;
-        let card_bg = theme.secondary;
+        let bar_bg = theme.secondary;
         let border = theme.border;
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
         let primary = theme.primary;
-        let is_dark = theme.mode.is_dark();
+        let primary_hover = theme.primary_hover;
+        let primary_active = theme.primary_active;
+        let primary_fg = theme.primary_foreground;
+        let sec_hover = theme.secondary_hover;
+        let sec_active = theme.secondary_active;
 
         let Some(ref data) = self.preview_data else {
             let msg = if self.preview_loading_path.is_some() {
@@ -863,16 +1024,27 @@ impl GlintApp {
                 .border_color(border)
                 .items_center()
                 .justify_center()
-                .p_4()
-                .child(div().text_sm().text_color(muted).child(msg))
+                .p(px(14.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(muted)
+                        .child(msg),
+                )
                 .into_any_element();
         };
 
         let is_stale_loading = self.preview_loading_path.is_some();
         let header_icon = if data.is_dir {
-            IconName::Folder
+            Icon::new(IconName::Folder)
+                .size(px(15.))
+                .text_color(pal.folder_icon)
         } else {
-            IconName::File
+            Icon::new(IconName::File)
+                .size(px(14.))
+                .text_color(pal.file_icon)
         };
 
         // Main preview body (image / code / folder / dataless / binary)
@@ -882,6 +1054,18 @@ impl GlintApp {
                 dimensions,
                 is_quicklook_thumb,
             } => {
+                // Adaptive image stage height (160px..300px) so small icons don't float in a giant box
+                let stage_h: f32 = match dimensions {
+                    Some((w, h)) => {
+                        let max_dim = (*w).max(*h) as f32;
+                        if max_dim <= 160.0 {
+                            160.0
+                        } else {
+                            (max_dim.min(284.0) + 24.0).clamp(160.0, 300.0)
+                        }
+                    }
+                    None => 220.0,
+                };
                 let caption = match (dimensions, *is_quicklook_thumb) {
                     (Some((w, h)), false) => format!("{w} × {h} px"),
                     (Some((w, h)), true) => format!("Quick Look preview · {w} × {h} px"),
@@ -890,16 +1074,14 @@ impl GlintApp {
                 };
                 v_flex()
                     .w_full()
-                    .gap_2()
+                    .gap(px(8.))
                     .child(
                         div()
                             .w_full()
-                            .h(px(300.))
-                            .p_2()
-                            .rounded_md()
-                            .bg(card_bg)
-                            .border_1()
-                            .border_color(border)
+                            .h(px(stage_h))
+                            .p(px(12.))
+                            .rounded(px(8.))
+                            .bg(pal.image_stage_bg)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -907,13 +1089,16 @@ impl GlintApp {
                             .child(
                                 img(path.clone())
                                     .max_w_full()
-                                    .max_h(px(284.))
+                                    .max_h(px(stage_h - 24.0))
                                     .object_fit(ObjectFit::Contain),
                             ),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(11.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight::NORMAL)
+                            .font_features(tabular_nums())
                             .text_color(muted)
                             .text_center()
                             .child(caption),
@@ -925,44 +1110,47 @@ impl GlintApp {
                 lang,
                 truncated,
             } => {
-                let mut code_box = v_flex()
-                    .w_full()
-                    .p_2()
-                    .rounded_md()
-                    .bg(card_bg)
-                    .border_1()
-                    .border_color(border)
+                // Borderless, horizontally scrollable code container so long lines are never clipped
+                let mut code_lines = v_flex()
+                    .min_w_full()
                     .font_family("Menlo")
-                    .text_xs();
+                    .pb(px(6.));
 
                 if lines.is_empty() {
-                    code_box = code_box.child(
+                    code_lines = code_lines.child(
                         div()
                             .py_3()
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .font_weight(FontWeight::NORMAL)
                             .text_color(muted)
                             .child("(empty file)"),
                     );
                 } else {
                     for (idx, line) in lines.iter().enumerate() {
-                        let styled = build_syntax_highlighted_line(line, *lang, is_dark);
-                        code_box = code_box.child(
+                        let styled = build_syntax_highlighted_line(line, *lang, is_dark, pal);
+                        code_lines = code_lines.child(
                             h_flex()
-                                .w_full()
-                                .gap_2()
+                                .gap(px(10.))
                                 .items_start()
                                 .child(
                                     div()
-                                        .w(px(28.))
+                                        .w(px(30.))
                                         .flex_shrink_0()
                                         .text_right()
-                                        .text_color(muted.opacity(0.65))
+                                        .text_size(px(11.))
+                                        .line_height(px(18.))
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_color(pal.code_line_num)
                                         .child(format!("{}", idx + 1)),
                                 )
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .overflow_hidden()
+                                        .flex_shrink_0()
                                         .whitespace_nowrap()
+                                        .text_size(px(12.))
+                                        .line_height(px(18.))
+                                        .font_weight(FontWeight::NORMAL)
                                         .text_color(fg)
                                         .child(styled),
                                 ),
@@ -970,18 +1158,29 @@ impl GlintApp {
                     }
                 }
 
-                let mut wrapper = v_flex().w_full().gap_1p5();
+                let mut wrapper = v_flex().w_full().gap(px(8.));
                 wrapper = wrapper.child(
                     h_flex()
                         .w_full()
                         .items_center()
                         .justify_between()
-                        .text_xs()
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight::NORMAL)
+                        .font_features(tabular_nums())
                         .text_color(muted)
                         .child(format!("{} · {} lines", lang.label(), lines.len()))
-                        .when(*truncated, |el| el.child("Truncated at 64 KB / 240 lines")),
+                        .when(*truncated, |el| el.child("First 240 lines / 64 KB")),
                 );
-                wrapper.child(code_box).into_any_element()
+                wrapper
+                    .child(
+                        div()
+                            .id("preview-code-scroll-x")
+                            .w_full()
+                            .overflow_x_scrollbar()
+                            .child(code_lines),
+                    )
+                    .into_any_element()
             }
             PreviewContent::Directory {
                 total_items,
@@ -992,31 +1191,32 @@ impl GlintApp {
                     format!("{total_items}+ items (showing first {})", entries.len())
                 } else if entries.len() < *total_items {
                     format!("{total_items} items (showing first {})", entries.len())
+                } else if *total_items == 1 {
+                    "1 item".to_string()
                 } else {
                     format!("{total_items} items")
                 };
-                let mut list = v_flex()
-                    .w_full()
-                    .rounded_md()
-                    .bg(card_bg)
-                    .border_1()
-                    .border_color(border)
-                    .py_1();
+                let mut list = v_flex().w_full();
                 if entries.is_empty() {
                     list = list.child(
                         div()
-                            .px_3()
                             .py_3()
-                            .text_xs()
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .font_weight(FontWeight::NORMAL)
                             .text_color(muted)
                             .child("Empty folder"),
                     );
                 } else {
                     for child in entries {
-                        let icon = if child.is_dir {
-                            IconName::Folder
+                        let icon_el = if child.is_dir {
+                            Icon::new(IconName::Folder)
+                                .size(px(15.))
+                                .text_color(pal.folder_icon)
                         } else {
-                            IconName::File
+                            Icon::new(IconName::File)
+                                .size(px(14.))
+                                .text_color(pal.file_icon)
                         };
                         let sz = if child.is_dir {
                             "—".to_string()
@@ -1026,28 +1226,28 @@ impl GlintApp {
                         list = list.child(
                             h_flex()
                                 .w_full()
-                                .px_2p5()
-                                .py_1()
-                                .gap_2()
+                                .h(px(26.))
+                                .gap(px(7.))
                                 .items_center()
-                                .child(
-                                    Icon::new(icon)
-                                        .xsmall()
-                                        .text_color(if child.is_dir { primary } else { muted }),
-                                )
+                                .child(icon_el)
                                 .child(
                                     div()
                                         .flex_1()
                                         .overflow_hidden()
-                                        .text_ellipsis()
+                                        .text_ellipsis_middle()
                                         .whitespace_nowrap()
-                                        .text_xs()
+                                        .text_size(px(13.))
+                                        .line_height(px(18.))
+                                        .font_weight(FontWeight::NORMAL)
                                         .text_color(fg)
                                         .child(child.name.clone()),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(12.))
+                                        .line_height(px(18.))
+                                        .font_weight(FontWeight::NORMAL)
+                                        .font_features(tabular_nums())
                                         .text_color(muted)
                                         .flex_shrink_0()
                                         .child(sz),
@@ -1057,30 +1257,39 @@ impl GlintApp {
                 }
                 v_flex()
                     .w_full()
-                    .gap_1p5()
-                    .child(div().text_xs().text_color(muted).child(count_label))
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight::NORMAL)
+                            .font_features(tabular_nums())
+                            .text_color(muted)
+                            .child(count_label),
+                    )
                     .child(list)
                     .into_any_element()
             }
             PreviewContent::Dataless => v_flex()
                 .w_full()
-                .p_4()
-                .gap_1()
-                .rounded_md()
-                .bg(card_bg)
-                .border_1()
-                .border_color(border)
+                .p(px(16.))
+                .gap(px(4.))
+                .rounded(px(8.))
+                .bg(pal.image_stage_bg)
                 .items_center()
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(px(13.))
+                        .line_height(px(18.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(fg)
                         .child("iCloud Placeholder (Not Downloaded)"),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .font_weight(FontWeight::NORMAL)
                         .text_color(muted)
                         .text_center()
                         .child("Skipped reading content to avoid triggering an automatic iCloud download."),
@@ -1088,36 +1297,37 @@ impl GlintApp {
                 .into_any_element(),
             PreviewContent::Binary { kind } => v_flex()
                 .w_full()
-                .p_4()
-                .gap_1()
-                .rounded_md()
-                .bg(card_bg)
-                .border_1()
-                .border_color(border)
+                .p(px(16.))
+                .gap(px(4.))
+                .rounded(px(8.))
+                .bg(pal.image_stage_bg)
                 .items_center()
-                .child(Icon::new(IconName::File).text_color(muted))
+                .child(Icon::new(IconName::File).size(px(18.)).text_color(pal.file_icon))
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(px(13.))
+                        .line_height(px(18.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(fg)
                         .child(kind.clone()),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .font_weight(FontWeight::NORMAL)
                         .text_color(muted)
                         .child("Press ⌘Y for macOS Quick Look or ⏎ to open"),
                 )
                 .into_any_element(),
             PreviewContent::Error(err) => div()
                 .w_full()
-                .p_3()
-                .rounded_md()
-                .bg(card_bg)
-                .border_1()
-                .border_color(border)
-                .text_xs()
+                .p(px(12.))
+                .rounded(px(8.))
+                .bg(pal.image_stage_bg)
+                .text_size(px(12.))
+                .line_height(px(17.))
+                .font_weight(FontWeight::NORMAL)
                 .text_color(muted)
                 .child(err.clone())
                 .into_any_element(),
@@ -1129,72 +1339,122 @@ impl GlintApp {
             format!("{} ({} B)", format_size(data.size), format_number(data.size as usize))
         };
 
-        let meta_row = |label: &'static str, value: String| {
+        let meta_row = |id: &'static str,
+                        label: &'static str,
+                        value: String,
+                        is_numeric: bool,
+                        is_mono: bool,
+                        middle_clip: bool| {
+            let tip_value = value.clone();
             h_flex()
                 .w_full()
-                .gap_2()
+                .gap(px(8.))
                 .items_start()
-                .text_xs()
                 .child(
                     div()
-                        .w(px(76.))
+                        .w(px(80.))
                         .flex_shrink_0()
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight::NORMAL)
                         .text_color(muted)
                         .child(label),
                 )
                 .child(
                     div()
+                        .id(id)
                         .flex_1()
                         .overflow_hidden()
-                        .text_ellipsis()
                         .whitespace_nowrap()
+                        .when(middle_clip, |el| {
+                            el.text_ellipsis_middle().tooltip(move |window, cx| {
+                                Tooltip::new(tip_value.clone()).build(window, cx)
+                            })
+                        })
+                        .when(!middle_clip, |el| el.text_ellipsis())
+                        .when(is_mono, |el| {
+                            el.font_family("Menlo")
+                                .text_size(px(11.))
+                                .line_height(px(16.))
+                        })
+                        .when(!is_mono, |el| {
+                            el.text_size(px(12.)).line_height(px(16.))
+                        })
+                        .font_weight(FontWeight::NORMAL)
+                        .when(is_numeric, |el| el.font_features(tabular_nums()))
                         .text_color(fg)
                         .child(value),
                 )
         };
 
+        let neutral_action = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .test_support()
+                .role(Role::Button)
+                .aria_label(label)
+                .h(px(24.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .bg(pal.badge_bg)
+                .hover(move |s| s.bg(sec_hover))
+                .active(move |s| s.bg(sec_active))
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(fg)
+                .child(label)
+        };
+
+        let preview_title_tip = data.filename.clone();
         v_flex()
             .id("preview-pane")
             .size_full()
             .bg(bg)
             .border_l_1()
             .border_color(border)
-            // Preview Header
+            // Preview Header (40px)
             .child(
                 h_flex()
                     .w_full()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
+                    .h(px(40.))
+                    .px(px(14.))
+                    .gap(px(8.))
                     .items_center()
-                    .bg(card_bg)
+                    .bg(bar_bg)
                     .border_b_1()
                     .border_color(border)
-                    .child(
-                        Icon::new(header_icon)
-                            .small()
-                            .text_color(if data.is_dir { primary } else { muted }),
-                    )
+                    .child(header_icon)
                     .child(
                         div()
+                            .id("preview-header-title")
                             .flex_1()
                             .overflow_hidden()
-                            .text_ellipsis()
+                            .text_ellipsis_middle()
                             .whitespace_nowrap()
-                            .text_sm()
+                            .text_size(px(14.))
+                            .line_height(px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(fg)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(preview_title_tip.clone()).build(window, cx)
+                            })
                             .child(data.filename.clone()),
                     )
                     .child(
                         div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(bg)
-                            .border_1()
-                            .border_color(border)
-                            .text_xs()
+                            .h(px(18.))
+                            .px(px(5.))
+                            .rounded(px(4.))
+                            .bg(pal.badge_bg)
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.))
+                            .line_height(px(14.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(muted)
                             .child(if is_stale_loading {
@@ -1214,7 +1474,7 @@ impl GlintApp {
                             })),
                     ),
             )
-            // Scrollable Preview Body + Metadata
+            // Scrollable Preview Body + Metadata (14px inset)
             .child(
                 div()
                     .id("preview-scroll")
@@ -1224,67 +1484,78 @@ impl GlintApp {
                     .child(
                         v_flex()
                             .w_full()
-                            .p_3()
-                            .gap_3()
+                            .p(px(14.))
+                            .gap(px(14.))
                             .child(body)
                             .child(
                                 v_flex()
                                     .w_full()
-                                    .pt_2()
-                                    .gap_1p5()
+                                    .pt(px(12.))
+                                    .gap(px(6.))
                                     .border_t_1()
                                     .border_color(border)
-                                    .child(meta_row("Size", size_display))
-                                    .child(meta_row("Modified", format_timestamp(data.mtime)))
-                                    .child(meta_row("Created", format_timestamp(data.ctime)))
-                                    .child(meta_row("Permissions", data.mode_str.clone()))
-                                    .child(meta_row("Location", data.dir_path.clone()))
+                                    .child(meta_row("meta-size", "Size", size_display, true, false, false))
+                                    .child(meta_row("meta-mtime", "Modified", format_timestamp(data.mtime), true, false, false))
+                                    .child(meta_row("meta-ctime", "Created", format_timestamp(data.ctime), true, false, false))
+                                    .child(meta_row("meta-mode", "Permissions", data.mode_str.clone(), false, true, false))
+                                    .child(meta_row("meta-loc", "Location", data.dir_path.clone(), false, false, true))
                                     .when(data.symlink_target.is_some(), |el| {
                                         el.child(meta_row(
+                                            "meta-target",
                                             "Target",
                                             data.symlink_target.clone().unwrap_or_default(),
+                                            false,
+                                            false,
+                                            true,
                                         ))
                                     }),
                             ),
                     ),
             )
-            // Quick Action Footer
+            // Quick Action Footer (40px): solid macOS blue Open + uniform neutral actions
             .child(
                 h_flex()
                     .w_full()
-                    .px_3()
-                    .py_2()
-                    .gap_1p5()
+                    .h(px(40.))
+                    .px(px(14.))
+                    .gap(px(6.))
                     .items_center()
-                    .bg(card_bg)
+                    .bg(bar_bg)
                     .border_t_1()
                     .border_color(border)
                     .child(
-                        Button::new("prev-open")
-                            .xsmall()
-                            .primary()
-                            .label("Open")
-                            .on_click(cx.listener(|this, _, _, cx| this.open_selected(cx))),
+                        div()
+                            .id("prev-open")
+                            .test_support()
+                            .role(Role::Button)
+                            .aria_label("Open")
+                            .h(px(24.))
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .bg(primary)
+                            .hover(move |s| s.bg(primary_hover))
+                            .active(move |s| s.bg(primary_active))
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(primary_fg)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_selected(cx)))
+                            .child("Open"),
                     )
                     .child(
-                        Button::new("prev-finder")
-                            .xsmall()
-                            .outline()
-                            .label("Finder")
+                        neutral_action("prev-finder", "Finder")
                             .on_click(cx.listener(|this, _, _, cx| this.reveal_selected(cx))),
                     )
                     .child(
-                        Button::new("prev-ql")
-                            .xsmall()
-                            .outline()
-                            .label("Quick Look")
+                        neutral_action("prev-ql", "Quick Look")
                             .on_click(cx.listener(|this, _, _, cx| this.quick_look_selected(cx))),
                     )
                     .child(
-                        Button::new("prev-copy")
-                            .xsmall()
-                            .ghost()
-                            .label("Copy Path")
+                        neutral_action("prev-copy", "Copy Path")
                             .on_click(cx.listener(|this, _, _, cx| this.copy_selected_path(cx))),
                     ),
             )
@@ -1292,7 +1563,12 @@ impl GlintApp {
     }
 }
 
-fn build_syntax_highlighted_line(line: &str, lang: CodeLang, is_dark: bool) -> StyledText {
+fn build_syntax_highlighted_line(
+    line: &str,
+    lang: CodeLang,
+    is_dark: bool,
+    pal: crate::theme::GlintPalette,
+) -> StyledText {
     let tokens = tokenize_code_line(line, lang);
     if tokens.is_empty() {
         return StyledText::new(line.to_string());
@@ -1305,8 +1581,7 @@ fn build_syntax_highlighted_line(line: &str, lang: CodeLang, is_dark: bool) -> S
                 (TokenKind::Keyword, false) => hsla(0.83, 0.72, 0.40, 1.0),
                 (TokenKind::String, true) => hsla(0.32, 0.60, 0.68, 1.0),
                 (TokenKind::String, false) => hsla(0.35, 0.65, 0.32, 1.0),
-                (TokenKind::Comment, true) => hsla(0.0, 0.0, 0.55, 1.0),
-                (TokenKind::Comment, false) => hsla(0.0, 0.0, 0.46, 1.0),
+                (TokenKind::Comment, _) => pal.code_comment,
                 (TokenKind::Number, true) => hsla(0.09, 0.80, 0.70, 1.0),
                 (TokenKind::Number, false) => hsla(0.08, 0.80, 0.40, 1.0),
                 (TokenKind::Key, true) => hsla(0.56, 0.78, 0.72, 1.0),
@@ -1314,13 +1589,9 @@ fn build_syntax_highlighted_line(line: &str, lang: CodeLang, is_dark: bool) -> S
                 (TokenKind::Attr, true) => hsla(0.14, 0.75, 0.68, 1.0),
                 (TokenKind::Attr, false) => hsla(0.10, 0.75, 0.38, 1.0),
             };
+            // Keep code uniformly NORMAL weight (per macOS typography spec)
             let style = HighlightStyle {
                 color: Some(color),
-                font_weight: if matches!(kind, TokenKind::Keyword) {
-                    Some(FontWeight::MEDIUM)
-                } else {
-                    None
-                },
                 ..Default::default()
             };
             (range, style)
@@ -1336,17 +1607,26 @@ impl Focusable for GlintApp {
 }
 
 impl Render for GlintApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_responsive_columns(window, cx);
+
         let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let pal = palette(is_dark);
         let bg = theme.background;
         let bar_bg = theme.secondary;
         let popover_bg = theme.popover;
         let accent_bg = theme.accent;
         let border = theme.border;
+        let ring = theme.ring;
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
         let primary = theme.primary;
-        let is_dark = theme.mode.is_dark();
+        let sec_active = theme.secondary_active;
+        let input_focused = self.input_state.read(cx).focus_handle(cx).is_focused(window);
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let default_preview_w = (viewport_w * 0.32).clamp(340.0, 440.0);
+
         let history_items = if self.history_open {
             self.visible_history()
         } else {
@@ -1359,29 +1639,111 @@ impl Render for GlintApp {
         let (dot_color, status_text) = match &self.status_snapshot {
             EngineStatus::Loading(msg) => (gpui::yellow(), msg.clone()),
             EngineStatus::Live { total_indexed } => (
-                gpui::green(),
+                pal.live_dot,
                 format!("Live · {} indexed", format_number(*total_indexed)),
             ),
             EngineStatus::Error(err) => (gpui::red(), format!("Error: {err}")),
         };
 
-        let hits_label = if let Some(ref err) = self.last_error {
+        let result_count_label = if self.last_hits == 1 {
+            "1 result".to_string()
+        } else {
+            format!("{} results", format_number(self.last_hits))
+        };
+        let latency_label = format!("{:.2} ms", self.last_latency_ms);
+        let error_label = self.last_error.as_ref().map(|err| {
             let one_line = err.split_whitespace().collect::<Vec<_>>().join(" ");
             format!("Query error: {one_line}")
-        } else {
-            format!(
-                "{} results · {:.2} ms",
-                format_number(self.last_hits),
-                self.last_latency_ms
-            )
-        };
+        });
 
         let selected_preview = self.selected_path.clone().unwrap_or_else(|| {
             format!(
-                "{} Summon · ⌘⇧H History · ⏎ Open · ⌘R Finder · ⌘⇧C Copy Path · ⌘Y Quick Look",
+                "{} Summon · ⌘⇧H History · ⌘P Preview · ⏎ Open · ⌘R Finder",
                 macos::hotkey_display_label()
             )
         });
+
+        let search_bounds_slot = Rc::clone(&self.search_bounds);
+        let table_bounds_slot = Rc::clone(&self.table_bounds);
+        let measured_search = self.search_bounds.get();
+
+        let make_toggle = |id: &'static str,
+                           label: &'static str,
+                           tip: &'static str,
+                           icon: Option<IconName>,
+                           active: bool,
+                           weight: FontWeight| {
+            let text_col = if active {
+                pal.active_toggle_fg
+            } else {
+                muted
+            };
+            h_flex()
+                .id(id)
+                .test_support()
+                .role(Role::Button)
+                .aria_label(label)
+                .h(px(26.))
+                .px(px(8.))
+                .gap(px(5.))
+                .rounded(px(6.))
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .bg(if active {
+                    pal.active_toggle_bg
+                } else {
+                    rgba(0x00000000).into()
+                })
+                .hover(move |s| {
+                    if active {
+                        s.bg(pal.active_toggle_bg)
+                    } else {
+                        s.bg(pal.hover_row_bg).text_color(fg)
+                    }
+                })
+                .active(move |s| {
+                    if active {
+                        s.bg(pal.active_toggle_bg.opacity(0.85))
+                    } else {
+                        s.bg(sec_active).text_color(fg)
+                    }
+                })
+                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .font_weight(weight)
+                .text_color(text_col)
+                .when_some(icon, |el, ic| {
+                    el.child(Icon::new(ic).size(px(13.)).text_color(text_col))
+                })
+                .child(label)
+        };
+
+        let make_table = || {
+            let slot = Rc::clone(&table_bounds_slot);
+            div()
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .child(
+                    DataTable::new(&self.table_state)
+                        .stripe(false)
+                        .bordered(false)
+                        .with_size(ComponentSize::Size(px(28.)))
+                        .header_row_height(px(26.)),
+                )
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            slot.set(Some(bounds));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+        };
 
         v_flex()
             .key_context("GlintApp")
@@ -1450,144 +1812,206 @@ impl Render for GlintApp {
                     macos::hide_to_menubar();
                 }
             }))
-            // --- Top Search & Filter Toolbar ---
+            // --- Top Search & Filter Toolbar (52px, 14px inset, 6px gaps) ---
             .child(
                 h_flex()
                     .w_full()
-                    .px_3()
-                    .py_2p5()
-                    .gap_2()
+                    .h(px(52.))
+                    .px(px(14.))
+                    .gap(px(6.))
                     .items_center()
                     .bg(bar_bg)
                     .border_b_1()
                     .border_color(border)
-                    // Brand badge
+                    // Brand wordmark (15/20 SEMIBOLD)
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_1p5()
-                            .pr_1()
-                            .child(Icon::new(IconName::Search).small().text_color(primary))
+                            .gap(px(6.))
+                            .pr(px(6.))
+                            .child(Icon::new(IconName::Search).size(px(15.)).text_color(primary))
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(px(15.))
+                                    .line_height(px(20.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(fg)
                                     .child("Glint"),
                             ),
                     )
-                    // Instant Search Input
+                    // Primary Search Field (32px height, 8px radius, 16/22 NORMAL, subtle blue focus ring)
                     .child(
                         div()
+                            .relative()
                             .flex_1()
-                            .child(Input::new(&self.input_state).cleanable(true).small()),
+                            .h(px(32.))
+                            .px(px(10.))
+                            .rounded(px(8.))
+                            .bg(pal.search_bg)
+                            .border_1()
+                            .border_color(if input_focused { ring } else { border })
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(16.))
+                                    .line_height(px(22.))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .child(
+                                        Input::new(&self.input_state)
+                                            .appearance(false)
+                                            .cleanable(true)
+                                            .text_size(px(16.))
+                                            .line_height(px(22.)),
+                                    ),
+                            )
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        search_bounds_slot.set(Some(bounds));
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            ),
                     )
-                    // Search History button (⌘⇧H / ⌥↓)
-                    .child({
-                        let btn = Button::new("btn-history")
-                            .small()
-                            .icon(IconName::Undo2)
-                            .label("History")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.history_open = !this.history_open;
-                                this.history_selected = 0;
-                                this.input_state.update(cx, |s, cx| s.focus(window, cx));
-                                cx.notify();
-                            }));
-                        if self.history_open {
-                            btn.primary()
-                        } else {
-                            btn.outline()
-                        }
-                    })
-                    // Match Path toggle (ON by default!)
-                    .child({
-                        let btn = Button::new("toggle-path")
-                            .small()
-                            .label("Path")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.match_path = !this.match_path;
-                                this.run_search(cx);
-                            }));
-                        if self.match_path {
-                            btn.primary()
-                        } else {
-                            btn.outline()
-                        }
-                    })
+                    // Search History toggle (12/16 MEDIUM, pale blue when active)
+                    .child(
+                        make_toggle(
+                            "btn-history",
+                            "History",
+                            "Search History (⌘⇧H or ⌥↓)",
+                            Some(IconName::Undo2),
+                            self.history_open,
+                            FontWeight::MEDIUM,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.history_open = !this.history_open;
+                            this.history_selected = 0;
+                            this.history_scroll.set_offset(point(px(0.), px(0.)));
+                            this.input_state.update(cx, |s, cx| s.focus(window, cx));
+                            cx.notify();
+                        })),
+                    )
+                    // Match Path toggle (ON by default)
+                    .child(
+                        make_toggle(
+                            "toggle-path",
+                            "Path",
+                            "Match anywhere in full path",
+                            None,
+                            self.match_path,
+                            FontWeight::MEDIUM,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.match_path = !this.match_path;
+                            this.run_search(cx);
+                        })),
+                    )
                     // Case Sensitive toggle
-                    .child({
-                        let btn = Button::new("toggle-case")
-                            .small()
-                            .label("Aa")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.case_sensitive = !this.case_sensitive;
-                                this.run_search(cx);
-                            }));
-                        if self.case_sensitive {
-                            btn.primary()
-                        } else {
-                            btn.outline()
-                        }
-                    })
+                    .child(
+                        make_toggle(
+                            "toggle-case",
+                            "Aa",
+                            "Case-sensitive matching",
+                            None,
+                            self.case_sensitive,
+                            FontWeight::MEDIUM,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.case_sensitive = !this.case_sensitive;
+                            this.run_search(cx);
+                        })),
+                    )
                     // Scope cycle pill (All / Files / Folders)
-                    .child({
-                        let btn = Button::new("toggle-scope")
-                            .small()
-                            .label(self.scope.label())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.scope = this.scope.next();
-                                this.run_search(cx);
-                            }));
-                        if self.scope != ScopeFilter::All {
-                            btn.primary()
-                        } else {
-                            btn.outline()
-                        }
-                    })
+                    .child(
+                        make_toggle(
+                            "toggle-scope",
+                            self.scope.label(),
+                            "Cycle scope: All / Files / Folders",
+                            None,
+                            self.scope != ScopeFilter::All,
+                            FontWeight::MEDIUM,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.scope = this.scope.next();
+                            this.run_search(cx);
+                        })),
+                    )
                     // Preview Pane toggle (⌘P / ⌥P)
-                    .child({
-                        let btn = Button::new("btn-preview")
-                            .small()
-                            .icon(if self.preview_open {
+                    .child(
+                        make_toggle(
+                            "btn-preview",
+                            "Preview",
+                            "Toggle Preview Pane (⌘P or ⌥P)",
+                            Some(if self.preview_open {
                                 IconName::PanelRightOpen
                             } else {
                                 IconName::PanelRight
-                            })
-                            .label("Preview")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_preview(cx);
-                            }));
-                        if self.preview_open {
-                            btn.primary()
-                        } else {
-                            btn.outline()
-                        }
-                    })
-                    // Re-index button
+                            }),
+                            self.preview_open,
+                            FontWeight::MEDIUM,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_preview(cx);
+                        })),
+                    )
+                    // Subtle divider before secondary utilities
+                    .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(border))
+                    // Re-index utility (12/16 NORMAL — visibly secondary)
                     .child(
-                        Button::new("btn-reindex")
-                            .small()
-                            .ghost()
-                            .label("Reindex")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.trigger_reindex();
-                            })),
+                        make_toggle(
+                            "btn-reindex",
+                            "Reindex",
+                            "Rebuild full macOS filesystem index",
+                            None,
+                            false,
+                            FontWeight::NORMAL,
+                        )
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.trigger_reindex();
+                        })),
                     )
                     // Dark / Light mode toggle
                     .child(
-                        Button::new("btn-theme")
-                            .small()
-                            .ghost()
-                            .icon(if is_dark { IconName::Sun } else { IconName::Moon })
-                            .on_click(move |_, window, cx| {
+                        div()
+                            .id("btn-theme")
+                            .test_support()
+                            .role(Role::Button)
+                            .aria_label("Toggle Theme")
+                            .size(px(26.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(muted)
+                            .hover(move |s| s.bg(pal.hover_row_bg).text_color(fg))
+                            .active(move |s| s.bg(sec_active).text_color(fg))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(if is_dark {
+                                    "Switch to Light Mode"
+                                } else {
+                                    "Switch to Dark Mode"
+                                })
+                                .build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 let next = if is_dark {
                                     ThemeMode::Light
                                 } else {
                                     ThemeMode::Dark
                                 };
                                 Theme::change(next, Some(window), cx);
-                            }),
+                                apply_glint_theme(cx);
+                                this.input_state.update(cx, |s, cx| s.focus(window, cx));
+                            }))
+                            .child(
+                                Icon::new(if is_dark { IconName::Sun } else { IconName::Moon })
+                                    .size(px(14.)),
+                            ),
                     ),
             )
             // --- Virtualized 120 FPS Results Table + Optional Resizable Preview Pane + Floating Search History ---
@@ -1602,18 +2026,13 @@ impl Render for GlintApp {
                         h_resizable("main-split")
                             .child(
                                 resizable_panel().child(
-                                    div().size_full().overflow_hidden().child(
-                                        DataTable::new(&self.table_state)
-                                            .stripe(true)
-                                            .bordered(true)
-                                            .small(),
-                                    ),
+                                    div().size_full().overflow_hidden().child(make_table()),
                                 ),
                             )
                             .child(
                                 resizable_panel()
-                                    .size(px(390.))
-                                    .size_range(px(270.)..px(700.))
+                                    .size(px(default_preview_w))
+                                    .size_range(px(300.)..px(700.))
                                     .child(preview_el),
                             )
                             .into_any_element()
@@ -1621,12 +2040,7 @@ impl Render for GlintApp {
                         div()
                             .size_full()
                             .overflow_hidden()
-                            .child(
-                                DataTable::new(&self.table_state)
-                                    .stripe(true)
-                                    .bordered(true)
-                                    .small(),
-                            )
+                            .child(make_table())
                             .into_any_element()
                     })
                     .when(self.history_open, |parent| {
@@ -1635,16 +2049,23 @@ impl Render for GlintApp {
                         } else {
                             format!("Recent Searches ({history_count})")
                         };
-                        let mut list = v_flex().w_full().py_1();
+                        let (pop_left, pop_width) = match measured_search {
+                            Some(b) => (b.origin.x, b.size.width.min(px(620.)).max(px(360.))),
+                            None => (px(78.), px(580.)),
+                        };
+
+                        let mut list = v_flex().w_full().py(px(4.));
                         if history_items.is_empty() {
                             list = list.child(
                                 div()
-                                    .px_3()
-                                    .py_4()
-                                    .text_sm()
+                                    .px(px(12.))
+                                    .py(px(16.))
+                                    .text_size(px(13.))
+                                    .line_height(px(18.))
+                                    .font_weight(FontWeight::NORMAL)
                                     .text_color(muted)
                                     .child(if history_count == 0 {
-                                        "No search history yet. Searches are saved when you press Enter or pause typing."
+                                        "No search history yet. Searches save when you press Enter or pause typing."
                                     } else {
                                         "No saved searches match your current query."
                                     }),
@@ -1655,53 +2076,39 @@ impl Render for GlintApp {
                                 let is_sel = row_idx == history_selected;
                                 let entry_for_click = entry.clone();
                                 let rel_time = format_relative_time(entry.last_used_unix);
-                                let mut badges = h_flex().items_center().gap_1().flex_shrink_0();
+                                let mut badges = h_flex().items_center().gap(px(4.)).flex_shrink_0();
+                                let make_badge = |text: &'static str| {
+                                    div()
+                                        .h(px(18.))
+                                        .px(px(5.))
+                                        .rounded(px(4.))
+                                        .bg(pal.badge_bg)
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(10.))
+                                        .line_height(px(14.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(muted)
+                                        .child(text)
+                                };
                                 if !entry.match_path {
-                                    badges = badges.child(
-                                        div()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(bar_bg)
-                                            .border_1()
-                                            .border_color(border)
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child("Name"),
-                                    );
+                                    badges = badges.child(make_badge("Name"));
                                 }
                                 if entry.case_sensitive {
-                                    badges = badges.child(
-                                        div()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(bar_bg)
-                                            .border_1()
-                                            .border_color(border)
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child("Aa"),
-                                    );
+                                    badges = badges.child(make_badge("Aa"));
                                 }
                                 if entry.scope != "all" {
-                                    badges = badges.child(
-                                        div()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(bar_bg)
-                                            .border_1()
-                                            .border_color(border)
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(ScopeFilter::from_key(&entry.scope).label()),
-                                    );
+                                    badges = badges
+                                        .child(make_badge(ScopeFilter::from_key(&entry.scope).label()));
                                 }
                                 if entry.use_count > 1 {
                                     badges = badges.child(
                                         div()
-                                            .text_xs()
+                                            .pl(px(2.))
+                                            .text_size(px(11.))
+                                            .line_height(px(15.))
+                                            .font_weight(FontWeight::NORMAL)
+                                            .font_features(tabular_nums())
                                             .text_color(muted)
                                             .child(format!("×{}", entry.use_count)),
                                     );
@@ -1710,21 +2117,36 @@ impl Render for GlintApp {
                                 list = list.child(
                                     h_flex()
                                         .id(("history-row", row_idx))
-                                        .w_full()
-                                        .px_3()
-                                        .py_1p5()
-                                        .gap_2()
+                                        .h(px(34.))
+                                        .mx(px(4.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .gap(px(8.))
                                         .items_center()
                                         .cursor_pointer()
-                                        .bg(if is_sel { accent_bg } else { popover_bg })
-                                        .hover(|s| s.bg(accent_bg))
+                                        .bg(if is_sel {
+                                            accent_bg
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .hover(move |s| {
+                                            if is_sel {
+                                                s.bg(accent_bg)
+                                            } else {
+                                                s.bg(pal.hover_row_bg)
+                                            }
+                                        })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.apply_history_entry(&entry_for_click, window, cx);
                                         }))
                                         .child(
                                             Icon::new(IconName::Search)
-                                                .xsmall()
-                                                .text_color(if is_sel { primary } else { muted }),
+                                                .size(px(13.))
+                                                .text_color(if is_sel {
+                                                    pal.active_toggle_fg
+                                                } else {
+                                                    muted
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -1732,7 +2154,8 @@ impl Render for GlintApp {
                                                 .overflow_hidden()
                                                 .text_ellipsis()
                                                 .whitespace_nowrap()
-                                                .text_sm()
+                                                .text_size(px(13.))
+                                                .line_height(px(18.))
                                                 .font_weight(if is_sel {
                                                     FontWeight::MEDIUM
                                                 } else {
@@ -1744,7 +2167,10 @@ impl Render for GlintApp {
                                         .child(badges)
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(px(11.))
+                                                .line_height(px(15.))
+                                                .font_weight(FontWeight::NORMAL)
+                                                .font_features(tabular_nums())
                                                 .text_color(muted)
                                                 .flex_shrink_0()
                                                 .child(rel_time),
@@ -1773,95 +2199,138 @@ impl Render for GlintApp {
                                 .id("history-popover")
                                 .absolute()
                                 .top(px(6.))
-                                .left(px(74.))
-                                .w(px(680.))
+                                .left(pop_left)
+                                .w(pop_width)
+                                .popover_style(cx)
                                 .bg(popover_bg)
-                                .border_1()
-                                .border_color(border)
-                                .rounded_lg()
-                                .shadow_lg()
+                                .rounded(px(12.))
                                 .overflow_hidden()
+                                // Popover header (36px)
                                 .child(
                                     h_flex()
                                         .w_full()
-                                        .px_3()
-                                        .py_2()
+                                        .h(px(36.))
+                                        .px(px(12.))
                                         .items_center()
                                         .justify_between()
-                                        .bg(bar_bg)
                                         .border_b_1()
                                         .border_color(border)
                                         .child(
                                             h_flex()
                                                 .items_center()
-                                                .gap_2()
+                                                .gap(px(8.))
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(px(13.))
+                                                        .line_height(px(18.))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(fg)
                                                         .child(header_title),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(px(11.))
+                                                        .line_height(px(15.))
+                                                        .font_weight(FontWeight::NORMAL)
                                                         .text_color(muted)
                                                         .child("⌥↑↓ navigate · ⏎ apply · Esc close"),
                                                 ),
                                         )
                                         .when(history_count > 0, |hdr| {
                                             hdr.child(
-                                                Button::new("btn-clear-history")
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .label("Clear All")
+                                                div()
+                                                    .id("btn-clear-history")
+                                                    .test_support()
+                                                    .role(Role::Button)
+                                                    .aria_label("Clear All")
+                                                    .px(px(6.))
+                                                    .py(px(2.))
+                                                    .rounded(px(4.))
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(pal.hover_row_bg).text_color(fg))
+                                                    .text_size(px(12.))
+                                                    .line_height(px(16.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(muted)
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.history.clear();
                                                         this.history_selected = 0;
                                                         cx.notify();
-                                                    })),
+                                                    }))
+                                                    .child("Clear All"),
                                             )
                                         }),
                                 )
-                                .child(list),
+                                // Max 8 visible rows (8 * 34 + 8 = 280px) with tracked keyboard scroll + vertical scrollbar
+                                .child(
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .max_h(px(280.))
+                                        .child(
+                                            div()
+                                                .id("history-list-scroll")
+                                                .w_full()
+                                                .max_h(px(280.))
+                                                .overflow_y_scroll()
+                                                .track_scroll(&self.history_scroll)
+                                                .child(list),
+                                        )
+                                        .child(Scrollbar::vertical(&self.history_scroll)),
+                                ),
                         )
                     }),
             )
-            // --- Compact Bottom Status Bar ---
+            // --- Compact Bottom Status Bar (24px, 6px dot, 11/15 tabular numerals) ---
             .child(
                 h_flex()
                     .w_full()
-                    .h(px(28.))
-                    .px_3()
-                    .gap_3()
+                    .h(px(24.))
+                    .px(px(14.))
+                    .gap(px(12.))
                     .items_center()
                     .justify_between()
                     .bg(bar_bg)
                     .border_t_1()
                     .border_color(border)
-                    .text_xs()
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(muted)
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_2()
+                            .gap(px(6.))
                             .flex_shrink_0()
-                            .child(div().size(px(7.)).rounded_full().bg(dot_color))
+                            .font_features(tabular_nums())
+                            .child(div().size(px(6.)).rounded_full().bg(dot_color))
                             .child(status_text)
                             .child("·")
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(fg)
-                                    .child(hits_label),
-                            ),
+                            .when_some(error_label, |el, msg| {
+                                el.child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(gpui::red())
+                                        .child(msg),
+                                )
+                            })
+                            .when(self.last_error.is_none(), |el| {
+                                el.child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(fg)
+                                        .child(result_count_label),
+                                )
+                                .child("·")
+                                .child(latency_label)
+                            }),
                     )
                     .child(
                         div()
                             .flex_1()
                             .text_right()
                             .overflow_hidden()
-                            .text_ellipsis()
+                            .text_ellipsis_middle()
                             .whitespace_nowrap()
                             .child(selected_preview),
                     ),
@@ -2050,16 +2519,17 @@ fn run_full_reindex(backend: &Arc<Mutex<SharedBackend>>) {
 fn build_highlighted_text(
     text: &str,
     spans: &[HighlightSpan],
-    accent: Hsla,
-    hl_bg: Hsla,
+    fg: Hsla,
+    bg: Option<Hsla>,
+    weight: FontWeight,
 ) -> StyledText {
     if spans.is_empty() || text.is_empty() {
         return StyledText::new(text.to_string());
     }
     let style = HighlightStyle {
-        color: Some(accent),
-        background_color: Some(hl_bg),
-        font_weight: Some(FontWeight::SEMIBOLD),
+        color: Some(fg),
+        background_color: bg,
+        font_weight: Some(weight),
         ..Default::default()
     };
     let mut raw: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
@@ -2173,6 +2643,7 @@ fn main() {
         .with_assets(Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            apply_glint_theme(cx);
             let mac_events = Arc::new(Mutex::new(macos::init_macos_integration()));
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.on_window_closed(|cx, _| {
