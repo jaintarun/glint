@@ -9,12 +9,16 @@
 //! - macOS iCloud `SF_DATALESS` detection (never triggers unwanted cloud downloads!)
 
 use std::ffi::CString;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use gpui_kit::gpui::RenderImage;
 
 const MAX_TEXT_READ_BYTES: usize = 64 * 1024;
 const MAX_TEXT_LINES: usize = 240;
@@ -72,7 +76,7 @@ pub struct DirChildPreview {
     pub size: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum PreviewContent {
     Text {
         lines: Vec<String>,
@@ -80,12 +84,12 @@ pub enum PreviewContent {
         truncated: bool,
     },
     Image {
-        path: PathBuf,
+        image: Arc<RenderImage>,
         dimensions: Option<(u32, u32)>,
         is_quicklook_thumb: bool,
     },
     Pdf {
-        image_path: PathBuf,
+        image: Arc<RenderImage>,
         page: usize,
         total_pages: usize,
         point_dims: (f32, f32),
@@ -100,6 +104,50 @@ pub enum PreviewContent {
         kind: String,
     },
     Error(String),
+}
+
+impl fmt::Debug for PreviewContent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PreviewContent::Text { lines, lang, truncated } => f
+                .debug_struct("Text")
+                .field("lines", &lines.len())
+                .field("lang", lang)
+                .field("truncated", truncated)
+                .finish(),
+            PreviewContent::Image { dimensions, is_quicklook_thumb, .. } => f
+                .debug_struct("Image")
+                .field("dimensions", dimensions)
+                .field("is_quicklook_thumb", is_quicklook_thumb)
+                .finish(),
+            PreviewContent::Pdf { page, total_pages, point_dims, .. } => f
+                .debug_struct("Pdf")
+                .field("page", page)
+                .field("total_pages", total_pages)
+                .field("point_dims", point_dims)
+                .finish(),
+            PreviewContent::Directory { total_items, capped, entries } => f
+                .debug_struct("Directory")
+                .field("total_items", total_items)
+                .field("capped", capped)
+                .field("entries", &entries.len())
+                .finish(),
+            PreviewContent::Dataless => write!(f, "Dataless"),
+            PreviewContent::Binary { kind } => f.debug_struct("Binary").field("kind", kind).finish(),
+            PreviewContent::Error(e) => f.debug_tuple("Error").field(e).finish(),
+        }
+    }
+}
+
+impl PreviewContent {
+    pub fn render_image(&self) -> Option<Arc<RenderImage>> {
+        match self {
+            PreviewContent::Pdf { image, .. } | PreviewContent::Image { image, .. } => {
+                Some(Arc::clone(image))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -220,13 +268,19 @@ pub fn load_preview_with_page(path_str: &str, pdf_page: usize) -> PreviewData {
             kind: "Special filesystem object".to_string(),
         }
     } else if ext_lower == "pdf" {
-        if let Some(pdf_content) = render_pdf_page(path, pdf_page.max(1), mtime, size) {
+        if let Some(pdf_content) = render_pdf_page(path, pdf_page.max(1)) {
             pdf_content
         } else if let Some((thumb_path, dims)) = generate_quicklook_thumbnail(path, mtime, size) {
-            PreviewContent::Image {
-                path: thumb_path,
-                dimensions: dims,
-                is_quicklook_thumb: true,
+            if let Some((img, dec_dims)) = decode_file_to_render_image(&thumb_path) {
+                PreviewContent::Image {
+                    image: img,
+                    dimensions: dims.or(Some(dec_dims)),
+                    is_quicklook_thumb: true,
+                }
+            } else {
+                PreviewContent::Binary {
+                    kind: "PDF document".to_string(),
+                }
             }
         } else {
             PreviewContent::Binary {
@@ -234,20 +288,32 @@ pub fn load_preview_with_page(path_str: &str, pdf_page: usize) -> PreviewData {
             }
         }
     } else if is_direct_gpu_image(&ext_lower) {
-        let dims = sniff_image_dimensions(path, &ext_lower);
-        PreviewContent::Image {
-            path: path.to_path_buf(),
-            dimensions: dims,
-            is_quicklook_thumb: false,
+        let sniffed = sniff_image_dimensions(path, &ext_lower);
+        if let Some((img, dec_dims)) = decode_file_to_render_image(path) {
+            PreviewContent::Image {
+                image: img,
+                dimensions: sniffed.or(Some(dec_dims)),
+                is_quicklook_thumb: false,
+            }
+        } else {
+            PreviewContent::Binary {
+                kind: describe_binary_ext(&ext_lower),
+            }
         }
     } else if let Some(lang) = detect_known_text_lang(&filename, &ext_lower) {
         load_text_preview(path, lang, size)
     } else if is_quicklook_thumb_ext(&ext_lower) {
         if let Some((thumb_path, dims)) = generate_quicklook_thumbnail(path, mtime, size) {
-            PreviewContent::Image {
-                path: thumb_path,
-                dimensions: dims,
-                is_quicklook_thumb: true,
+            if let Some((img, dec_dims)) = decode_file_to_render_image(&thumb_path) {
+                PreviewContent::Image {
+                    image: img,
+                    dimensions: dims.or(Some(dec_dims)),
+                    is_quicklook_thumb: true,
+                }
+            } else {
+                PreviewContent::Binary {
+                    kind: describe_binary_ext(&ext_lower),
+                }
             }
         } else {
             PreviewContent::Binary {
@@ -576,21 +642,50 @@ fn generate_quicklook_thumbnail(
     })
 }
 
-// --- Native macOS CoreGraphics + ImageIO high-DPI multi-page PDF renderer ---
+/// Decode a raster image file on the background thread directly into a GPUI BGRA8 `RenderImage`
+/// so the UI renders it synchronously on Frame 1 with zero blank flash.
+fn decode_file_to_render_image(path: &Path) -> Option<(Arc<RenderImage>, (u32, u32))> {
+    use image::ImageDecoder;
+
+    let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = decoder.orientation().ok();
+    let mut dyn_img = image::DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(orient) = orientation {
+        dyn_img.apply_orientation(orient);
+    }
+    let orig_dims = (dyn_img.width(), dyn_img.height());
+    // Cap gigantic camera RAW/panoramas at 2800px so GPU upload stays instantaneous
+    const MAX_GPU_DIM: u32 = 2800;
+    if orig_dims.0 > MAX_GPU_DIM || orig_dims.1 > MAX_GPU_DIM {
+        dyn_img = dyn_img.resize(
+            MAX_GPU_DIM,
+            MAX_GPU_DIM,
+            image::imageops::FilterType::Triangle,
+        );
+    }
+    let mut rgba = dyn_img.into_rgba8();
+    // GPUI RenderImage expects BGRA pixel layout
+    for px in rgba.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let frame = image::Frame::new(rgba);
+    let render_img = Arc::new(RenderImage::new(smallvec::smallvec![frame]));
+    Some((render_img, orig_dims))
+}
+
+// --- Native macOS CoreGraphics zero-disk high-DPI multi-page PDF renderer ---
 
 #[cfg(target_os = "macos")]
-fn render_pdf_page(
-    path: &Path,
-    requested_page: usize,
-    mtime: i64,
-    size: u64,
-) -> Option<PreviewContent> {
+fn render_pdf_page(path: &Path, requested_page: usize) -> Option<PreviewContent> {
     use std::ffi::c_void;
     use std::ptr;
 
     const PDF_MAX_RASTER_PX: f64 = 1800.0;
-    const K_CG_PDF_MEDIA_BOX: i32 = 0;
-    const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+    const K_CG_PDF_CROP_BOX: i32 = 1;
+    // Little-endian BGRA8 premultiplied (`kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst`)
+    // matches GPUI's native `RenderImage` BGRA layout directly — zero byte-swap, zero PNG I/O!
+    const K_CG_BITMAP_BGRA_PREMULTIPLIED: u32 = (2 << 12) | 2;
     const K_CG_INTERPOLATION_HIGH: i32 = 3;
 
     #[repr(C)]
@@ -631,11 +726,6 @@ fn render_pdf_page(
             buf_len: isize,
             is_directory: bool,
         ) -> *const c_void;
-        fn CFStringCreateWithCString(
-            alloc: *const c_void,
-            c_str: *const std::ffi::c_char,
-            encoding: u32,
-        ) -> *const c_void;
     }
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -667,27 +757,10 @@ fn render_pdf_page(
         fn CGContextRelease(c: *mut c_void);
         fn CGContextSetRGBFillColor(c: *mut c_void, r: f64, g: f64, b: f64, a: f64);
         fn CGContextFillRect(c: *mut c_void, rect: CGRect);
+        fn CGContextScaleCTM(c: *mut c_void, sx: f64, sy: f64);
         fn CGContextConcatCTM(c: *mut c_void, transform: CGAffineTransform);
         fn CGContextSetInterpolationQuality(c: *mut c_void, quality: i32);
         fn CGContextDrawPDFPage(c: *mut c_void, page: *mut c_void);
-        fn CGBitmapContextCreateImage(c: *mut c_void) -> *mut c_void;
-        fn CGImageRelease(image: *mut c_void);
-    }
-
-    #[link(name = "ImageIO", kind = "framework")]
-    unsafe extern "C" {
-        fn CGImageDestinationCreateWithURL(
-            url: *const c_void,
-            type_uti: *const c_void,
-            count: usize,
-            options: *const c_void,
-        ) -> *mut c_void;
-        fn CGImageDestinationAddImage(
-            dest: *mut c_void,
-            image: *mut c_void,
-            properties: *const c_void,
-        );
-        fn CGImageDestinationFinalize(dest: *mut c_void) -> bool;
     }
 
     let path_bytes = path.as_os_str().as_bytes();
@@ -719,7 +792,7 @@ fn render_pdf_page(
             return None;
         }
 
-        let raw_box = CGPDFPageGetBoxRect(page, K_CG_PDF_MEDIA_BOX);
+        let raw_box = CGPDFPageGetBoxRect(page, K_CG_PDF_CROP_BOX);
         let rot = CGPDFPageGetRotationAngle(page).rem_euclid(360);
         let (pt_w, pt_h) = if rot == 90 || rot == 270 {
             (raw_box.size.height.abs(), raw_box.size.width.abs())
@@ -731,33 +804,13 @@ fn render_pdf_page(
             return None;
         }
 
-        // Rasterize up to 1800px on longest side (crisp Retina 2x even when zoomed to 200%!)
-        let scale = (PDF_MAX_RASTER_PX / pt_w.max(pt_h)).clamp(1.0, 3.0);
+        // Rasterize up to 1800px on longest side (crisp Retina 2x even when zoomed to 200%,
+        // and up to 6x for small vector icon PDFs so they never look pixelated).
+        let scale = (PDF_MAX_RASTER_PX / pt_w.max(pt_h)).clamp(1.0, 6.0);
         let px_w = (pt_w * scale).round().max(1.0) as usize;
         let px_h = (pt_h * scale).round().max(1.0) as usize;
 
-        let cache_dir = thumb_cache_dir();
-        if !cache_dir.exists() {
-            let _ = fs::create_dir_all(&cache_dir);
-            let _ = fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700));
-        }
-        let key = fnv1a_64(&[
-            b"cgpdf1800",
-            path_bytes,
-            &mtime.to_le_bytes(),
-            &size.to_le_bytes(),
-            &(page_num as u64).to_le_bytes(),
-        ]);
-        let cached = cache_dir.join(format!("pdf_{key:016x}.png"));
-        if cached.exists() {
-            CGPDFDocumentRelease(doc);
-            return Some(PreviewContent::Pdf {
-                image_path: cached,
-                page: page_num,
-                total_pages,
-                point_dims: (pt_w as f32, pt_h as f32),
-            });
-        }
+        let mut bgra_buf = vec![0u8; px_w.checked_mul(px_h)?.checked_mul(4)?];
 
         let color_space = CGColorSpaceCreateDeviceRGB();
         if color_space.is_null() {
@@ -765,13 +818,13 @@ fn render_pdf_page(
             return None;
         }
         let ctx = CGBitmapContextCreate(
-            ptr::null_mut(),
+            bgra_buf.as_mut_ptr() as *mut c_void,
             px_w,
             px_h,
             8,
             px_w * 4,
             color_space,
-            K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+            K_CG_BITMAP_BGRA_PREMULTIPLIED,
         );
         CGColorSpaceRelease(color_space);
         if ctx.is_null() {
@@ -791,70 +844,41 @@ fn render_pdf_page(
         CGContextFillRect(ctx, dest_rect);
         CGContextSetInterpolationQuality(ctx, K_CG_INTERPOLATION_HIGH);
 
+        // NOTE: CGPDFPageGetDrawingTransform never scales UP past 1.0!
+        // Pre-scaling the CTM by `scale` and mapping the page into its point rect
+        // `(0, 0, pt_w, pt_h)` fills 100% of `px_w x px_h` edge-to-edge at full Retina DPI.
+        let pt_rect = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: pt_w,
+                height: pt_h,
+            },
+        };
+        CGContextScaleCTM(ctx, scale, scale);
         let transform =
-            CGPDFPageGetDrawingTransform(page, K_CG_PDF_MEDIA_BOX, dest_rect, 0, true);
+            CGPDFPageGetDrawingTransform(page, K_CG_PDF_CROP_BOX, pt_rect, 0, true);
         CGContextConcatCTM(ctx, transform);
         CGContextDrawPDFPage(ctx, page);
 
-        let cg_img = CGBitmapContextCreateImage(ctx);
         CGContextRelease(ctx);
         CGPDFDocumentRelease(doc);
-        if cg_img.is_null() {
-            return None;
-        }
 
-        // Write atomically via temp file + rename so partially written PNGs are never read
-        let tmp_path = cache_dir.join(format!("pdf_tmp_{}_{key:016x}.png", std::process::id()));
-        let tmp_bytes = tmp_path.as_os_str().as_bytes();
-        let out_url = CFURLCreateFromFileSystemRepresentation(
-            ptr::null(),
-            tmp_bytes.as_ptr(),
-            tmp_bytes.len() as isize,
-            false,
-        );
-        let png_uti = CFStringCreateWithCString(
-            ptr::null(),
-            c"public.png".as_ptr(),
-            0x0800_0100, // kCFStringEncodingUTF8
-        );
-        let mut ok = false;
-        if !out_url.is_null() && !png_uti.is_null() {
-            let dest = CGImageDestinationCreateWithURL(out_url, png_uti, 1, ptr::null());
-            if !dest.is_null() {
-                CGImageDestinationAddImage(dest, cg_img, ptr::null());
-                ok = CGImageDestinationFinalize(dest);
-                CFRelease(dest as *const c_void);
-            }
-        }
-        if !png_uti.is_null() {
-            CFRelease(png_uti);
-        }
-        if !out_url.is_null() {
-            CFRelease(out_url);
-        }
-        CGImageRelease(cg_img);
+        let bgra_img = image::RgbaImage::from_raw(px_w as u32, px_h as u32, bgra_buf)?;
+        let render_img = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+            bgra_img
+        )]));
 
-        if ok && fs::rename(&tmp_path, &cached).is_ok() {
-            Some(PreviewContent::Pdf {
-                image_path: cached,
-                page: page_num,
-                total_pages,
-                point_dims: (pt_w as f32, pt_h as f32),
-            })
-        } else {
-            let _ = fs::remove_file(&tmp_path);
-            None
-        }
+        Some(PreviewContent::Pdf {
+            image: render_img,
+            page: page_num,
+            total_pages,
+            point_dims: (pt_w as f32, pt_h as f32),
+        })
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn render_pdf_page(
-    _path: &Path,
-    _requested_page: usize,
-    _mtime: i64,
-    _size: u64,
-) -> Option<PreviewContent> {
+fn render_pdf_page(_path: &Path, _requested_page: usize) -> Option<PreviewContent> {
     None
 }
 

@@ -291,6 +291,29 @@ impl GlintTableDelegate {
         let r = self.get_row(row_ix)?;
         Some(join_display_path(&r.dir_path, &r.filename))
     }
+
+    /// Locate `target_path` near `approx_ix` in the current result handle (O(1) fast path
+    /// when unchanged, bounded `±radius` window scan when rows were inserted/deleted above).
+    fn find_row_near(&mut self, approx_ix: usize, target_path: &str, radius: usize) -> Option<usize> {
+        if self.total_rows == 0 {
+            return None;
+        }
+        let clamped = approx_ix.min(self.total_rows - 1);
+        if self.full_path_at(clamped).as_deref() == Some(target_path) {
+            return Some(clamped);
+        }
+        let start = clamped.saturating_sub(radius);
+        let end = (clamped + radius + 1).min(self.total_rows);
+        for ix in start..end {
+            if ix == clamped {
+                continue;
+            }
+            if self.full_path_at(ix).as_deref() == Some(target_path) {
+                return Some(ix);
+            }
+        }
+        None
+    }
 }
 
 impl Drop for GlintTableDelegate {
@@ -545,6 +568,7 @@ struct GlintApp {
     case_sensitive: bool,
     scope: ScopeFilter,
     sort_spec: Arc<Mutex<SortSpec>>,
+    last_applied_sort: SortSpec,
     last_query: String,
     last_latency_ms: f64,
     last_hits: usize,
@@ -700,6 +724,22 @@ impl GlintApp {
                         }
                     }
 
+                    // 1b. Sync selected path + preview if user re-sorted via table column header
+                    let cur_sort = *app.sort_spec.lock().unwrap();
+                    if cur_sort != app.last_applied_sort {
+                        app.last_applied_sort = cur_sort;
+                        if let Some(ix) = app.selected_row {
+                            let new_path = app
+                                .table_state
+                                .update(cx, |t, _| t.delegate_mut().full_path_at(ix));
+                            if new_path != app.selected_path {
+                                app.selected_path = new_path;
+                                app.refresh_preview(cx);
+                                cx.notify();
+                            }
+                        }
+                    }
+
                     // 2. Every 250ms: sync backend status + idle-settle search history
                     if tick % 5 == 0 {
                         let (status, should_refresh) = {
@@ -718,7 +758,7 @@ impl GlintApp {
                         }
 
                         if should_refresh {
-                            app.run_search(cx);
+                            app.run_search_live(cx);
                         } else {
                             cx.notify();
                         }
@@ -741,6 +781,7 @@ impl GlintApp {
             case_sensitive: false,
             scope: ScopeFilter::All,
             sort_spec,
+            last_applied_sort: SortSpec::default(),
             last_query: String::new(),
             last_latency_ms: 0.0,
             last_hits: 0,
@@ -892,6 +933,14 @@ impl GlintApp {
         }
     }
 
+    fn set_preview_data(&mut self, next: Option<PreviewData>, cx: &mut Context<Self>) {
+        if let Some(old) = std::mem::replace(&mut self.preview_data, next) {
+            if let Some(old_img) = old.content.render_image() {
+                cx.drop_image(old_img, None);
+            }
+        }
+    }
+
     fn refresh_preview(&mut self, cx: &mut Context<Self>) {
         self.load_preview_async(false, cx);
     }
@@ -903,7 +952,7 @@ impl GlintApp {
         let Some(path) = self.selected_path.clone() else {
             self.preview_gen = self.preview_gen.wrapping_add(1);
             self.preview_loading_path = None;
-            self.preview_data = None;
+            self.set_preview_data(None, cx);
             return;
         };
 
@@ -934,8 +983,10 @@ impl GlintApp {
             let _ = this.update(cx, |app, cx| {
                 if app.preview_gen == generation {
                     app.preview_loading_path = None;
-                    app.preview_data = Some(data);
+                    app.set_preview_data(Some(data), cx);
                     cx.notify();
+                } else if let Some(stale_img) = data.content.render_image() {
+                    cx.drop_image(stale_img, None);
                 }
             });
         })
@@ -1052,6 +1103,14 @@ impl GlintApp {
     }
 
     fn run_search(&mut self, cx: &mut Context<Self>) {
+        self.run_search_inner(false, cx);
+    }
+
+    fn run_search_live(&mut self, cx: &mut Context<Self>) {
+        self.run_search_inner(true, cx);
+    }
+
+    fn run_search_inner(&mut self, preserve_selection: bool, cx: &mut Context<Self>) {
         if let Some(prev) = self.active_cancel.take() {
             prev.store(true, Ordering::Relaxed);
         }
@@ -1064,12 +1123,16 @@ impl GlintApp {
         let cancel = Arc::new(AtomicBool::new(false));
         self.active_cancel = Some(Arc::clone(&cancel));
 
+        let prev_row = self.selected_row;
+        let prev_path = self.selected_path.clone();
+
         let query = self.effective_query();
         let opts = QueryOptions {
             match_path: self.match_path,
             case_sensitive: self.case_sensitive,
         };
         let sort = *self.sort_spec.lock().unwrap();
+        self.last_applied_sort = sort;
 
         let t0 = Instant::now();
         match live.search_cancellable(&query, opts, sort, Some(&cancel)) {
@@ -1080,15 +1143,69 @@ impl GlintApp {
                 self.last_latency_ms = ms;
                 self.last_error = None;
 
+                // Update delegate results without calling `table.refresh(cx)`, which would
+                // rebuild col_groups and wipe out user-resized column widths.
                 self.table_state.update(cx, |table, cx| {
                     table
                         .delegate_mut()
                         .set_results(Arc::clone(&live), handle, hits, sort);
-                    table.refresh(cx);
+                    cx.notify();
                 });
 
-                // Synchronize visual selection in TableState with row 0 (without closing History)
-                if hits > 0 {
+                if hits == 0 {
+                    self.selected_row = None;
+                    self.selected_path = None;
+                    self.table_state.update(cx, |table, cx| {
+                        table.clear_selection(cx);
+                    });
+                    self.refresh_preview(cx);
+                } else if preserve_selection {
+                    if let Some(ref target_path) = prev_path {
+                        let approx = prev_row.unwrap_or(0);
+                        let found_ix = self.table_state.update(cx, |t, _| {
+                            t.delegate_mut().find_row_near(approx, target_path, 64)
+                        });
+                        if let Some(new_ix) = found_ix {
+                            // Keep exact same file selected, scroll position untouched, and
+                            // never cancel/flicker the active preview!
+                            self.selected_row = Some(new_ix);
+                            self.selected_path = Some(target_path.clone());
+                            if self.table_state.read(cx).selected_row() != Some(new_ix) {
+                                self.suppress_select_close_history = true;
+                                self.table_state.update(cx, |table, cx| {
+                                    table.set_selected_row(new_ix, cx);
+                                });
+                            }
+                        } else {
+                            // Previously selected file disappeared or moved far away; clamp
+                            // near previous row instead of jumping back to row 0.
+                            let next_ix = approx.min(hits - 1);
+                            self.selected_row = Some(next_ix);
+                            self.selected_path = self
+                                .table_state
+                                .update(cx, |t, _| t.delegate_mut().full_path_at(next_ix));
+                            self.suppress_select_close_history = true;
+                            self.table_state.update(cx, |table, cx| {
+                                table.set_selected_row(next_ix, cx);
+                            });
+                            if self.selected_path != prev_path {
+                                self.refresh_preview(cx);
+                            }
+                        }
+                    } else {
+                        // First time results became non-empty (e.g., initial index load finished)
+                        self.selected_row = Some(0);
+                        self.selected_path = self
+                            .table_state
+                            .update(cx, |t, _| t.delegate_mut().full_path_at(0));
+                        self.suppress_select_close_history = true;
+                        self.table_state.update(cx, |table, cx| {
+                            table.set_selected_row(0, cx);
+                        });
+                        self.refresh_preview(cx);
+                    }
+                } else {
+                    // Explicit user query / filter change: jump cleanly to row 0
                     self.selected_row = Some(0);
                     self.selected_path = self
                         .table_state
@@ -1096,15 +1213,10 @@ impl GlintApp {
                     self.suppress_select_close_history = true;
                     self.table_state.update(cx, |table, cx| {
                         table.set_selected_row(0, cx);
+                        table.scroll_to_row(0, cx);
                     });
-                } else {
-                    self.selected_row = None;
-                    self.selected_path = None;
-                    self.table_state.update(cx, |table, cx| {
-                        table.clear_selection(cx);
-                    });
+                    self.refresh_preview(cx);
                 }
-                self.refresh_preview(cx);
             }
             Err(e) => {
                 if e.message != "search cancelled" {
@@ -1481,7 +1593,7 @@ impl GlintApp {
         // Full-bleed expanding preview stage (`flex_1().min_h_0().w_full()` — ZERO wasted space!)
         let stage: AnyElement = match &data.content {
             PreviewContent::Pdf {
-                image_path,
+                image,
                 point_dims,
                 ..
             } => match zoom_state {
@@ -1497,7 +1609,7 @@ impl GlintApp {
                     .justify_center()
                     .overflow_hidden()
                     .child(
-                        img(image_path.clone())
+                        img(image.clone())
                             .size_full()
                             .object_fit(ObjectFit::Contain),
                     )
@@ -1511,7 +1623,7 @@ impl GlintApp {
                         .min_h_0()
                         .w_full()
                         .bg(pal.image_stage_bg)
-                        .overflow_scroll()
+                        .overflow_scrollbar()
                         .child(
                             div()
                                 .min_w_full()
@@ -1528,7 +1640,7 @@ impl GlintApp {
                                         .shadow_md()
                                         .bg(gpui::white())
                                         .child(
-                                            img(image_path.clone())
+                                            img(image.clone())
                                                 .w(px(w))
                                                 .h(px(h))
                                                 .object_fit(ObjectFit::Contain),
@@ -1539,7 +1651,7 @@ impl GlintApp {
                 }
             },
             PreviewContent::Image {
-                path,
+                image,
                 dimensions,
                 is_quicklook_thumb,
             } => match zoom_state {
@@ -1563,11 +1675,11 @@ impl GlintApp {
                         .justify_center()
                         .overflow_hidden()
                         .child(match tiny_cap {
-                            Some((cw, ch)) => img(path.clone())
+                            Some((cw, ch)) => img(image.clone())
                                 .max_w(px(cw))
                                 .max_h(px(ch))
                                 .object_fit(ObjectFit::Contain),
-                            None => img(path.clone())
+                            None => img(image.clone())
                                 .size_full()
                                 .object_fit(ObjectFit::Contain),
                         })
@@ -1585,7 +1697,7 @@ impl GlintApp {
                         .min_h_0()
                         .w_full()
                         .bg(pal.image_stage_bg)
-                        .overflow_scroll()
+                        .overflow_scrollbar()
                         .child(
                             div()
                                 .min_w_full()
@@ -1595,7 +1707,7 @@ impl GlintApp {
                                 .items_center()
                                 .justify_center()
                                 .child(
-                                    img(path.clone())
+                                    img(image.clone())
                                         .w(px(w))
                                         .h(px(h))
                                         .flex_shrink_0()
@@ -1612,7 +1724,8 @@ impl GlintApp {
                 let wrap = self.preview_code_wrap;
 
                 let mut code_lines = v_flex()
-                    .w_full()
+                    .when(wrap, |el| el.w_full())
+                    .when(!wrap, |el| el.min_w_full())
                     .p(px(12.))
                     .font_family("Menlo");
 
@@ -1674,7 +1787,7 @@ impl GlintApp {
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .overflow_scroll()
+                        .overflow_scrollbar()
                         .child(code_lines)
                         .into_any_element()
                 }
@@ -2972,8 +3085,15 @@ fn spawn_backend_driver(backend: Arc<Mutex<SharedBackend>>) {
 
         // 2. Live FSEvents consumer loop + background compaction
         if let Some(watcher) = watcher {
+            let thumbs_prefix = {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+                format!("{home}/.cache/glint/thumbs")
+            };
             let rx = watcher.receiver();
             while let Ok(batch) = rx.recv() {
+                let only_glint_thumbs = !batch.full_rescan_needed
+                    && batch.must_rescan_roots.iter().all(|p| p.starts_with(&thumbs_prefix))
+                    && batch.dirty_dirs.iter().all(|p| p.starts_with(&thumbs_prefix));
                 if let Ok(rep) = live.apply_fsevent_batch(&batch) {
                     if rep.added > 0 || rep.removed > 0 || rep.modified > 0 {
                         let v = live.view();
@@ -2986,7 +3106,9 @@ fn spawn_backend_driver(backend: Arc<Mutex<SharedBackend>>) {
                         g.status = EngineStatus::Live {
                             total_indexed: approx_total,
                         };
-                        g.needs_ui_refresh = true;
+                        if !only_glint_thumbs {
+                            g.needs_ui_refresh = true;
+                        }
                     }
                     if live.needs_compaction() {
                         if let Ok(new_snap) = live.compact_to_disk(&db_path) {

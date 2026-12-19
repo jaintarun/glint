@@ -14,9 +14,11 @@ driver = ["gpui-kit/driver"]
 [dependencies]
 glint-core = { path = "../glint-core" }
 gpui-kit = "1.0.0"
+image = { version = "0.25.1", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+smallvec = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
