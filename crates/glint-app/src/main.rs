@@ -162,7 +162,7 @@ impl ScopeFilter {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum EngineStatus {
     Loading(String),
     Live {
@@ -576,6 +576,9 @@ struct GlintApp {
     selected_row: Option<usize>,
     selected_path: Option<String>,
     status_snapshot: EngineStatus,
+    ui_refresh_pending: bool,
+    last_live_refresh: Option<Instant>,
+    was_window_active: bool,
     active_cancel: Option<Arc<AtomicBool>>,
     history: SearchHistory,
     history_open: bool,
@@ -703,7 +706,13 @@ impl GlintApp {
                         match ev {
                             MacEvent::FocusSearch => {
                                 app.input_state.update(cx, |s, cx| s.focus(window, cx));
-                                cx.notify();
+                                if app.ui_refresh_pending {
+                                    app.ui_refresh_pending = false;
+                                    app.last_live_refresh = Some(Instant::now());
+                                    app.run_search_live(cx);
+                                } else {
+                                    cx.notify();
+                                }
                             }
                             MacEvent::ShowHistory => {
                                 app.history_open = true;
@@ -740,7 +749,8 @@ impl GlintApp {
                         }
                     }
 
-                    // 2. Every 250ms: sync backend status + idle-settle search history
+                    // 2. Every 250ms: sync backend status + idle-settle search history.
+                    // Avoid waking GPUI or re-sorting 13M+ rows while idle or hidden in menu bar!
                     if tick % 5 == 0 {
                         let (status, should_refresh) = {
                             let mut guard = app.backend.lock().unwrap();
@@ -748,7 +758,10 @@ impl GlintApp {
                             guard.needs_ui_refresh = false;
                             (guard.status.clone(), refresh)
                         };
-                        app.status_snapshot = status;
+                        let status_changed = status != app.status_snapshot;
+                        if status_changed {
+                            app.status_snapshot = status;
+                        }
 
                         if let Some(t) = app.last_input_change {
                             if t.elapsed() >= HISTORY_SETTLE_DELAY && app.last_hits > 0 {
@@ -758,8 +771,25 @@ impl GlintApp {
                         }
 
                         if should_refresh {
+                            app.ui_refresh_pending = true;
+                        }
+
+                        let is_active = window.is_window_active();
+                        let just_activated = is_active && !app.was_window_active;
+                        app.was_window_active = is_active;
+
+                        let initial_populate = app.last_hits == 0 && app.last_query.is_empty();
+                        let throttle_ok = just_activated
+                            || initial_populate
+                            || app
+                                .last_live_refresh
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+
+                        if app.ui_refresh_pending && (is_active || initial_populate) && throttle_ok {
+                            app.ui_refresh_pending = false;
+                            app.last_live_refresh = Some(Instant::now());
                             app.run_search_live(cx);
-                        } else {
+                        } else if status_changed && is_active {
                             cx.notify();
                         }
                     }
@@ -789,6 +819,9 @@ impl GlintApp {
             selected_row: None,
             selected_path: None,
             status_snapshot,
+            ui_refresh_pending: false,
+            last_live_refresh: None,
+            was_window_active: true,
             active_cancel: None,
             history: SearchHistory::load_default(),
             history_open: false,
@@ -3029,13 +3062,13 @@ fn spawn_backend_driver(backend: Arc<Mutex<SharedBackend>>) {
 
         let (live, watcher) = match loaded_live {
             Some((live, since_ev)) => {
-                let watcher = FsEventWatcher::start(root, since_ev, 0.2, true).ok();
+                let watcher = FsEventWatcher::start(root, since_ev, 0.5, true).ok();
                 (live, watcher)
             }
             None => {
                 // First run or volume UUID mismatch: start FSEvents BEFORE walking so zero events are missed!
                 let start_ev = current_event_id();
-                let watcher = FsEventWatcher::start(root, Some(start_ev), 0.2, true).ok();
+                let watcher = FsEventWatcher::start(root, Some(start_ev), 0.5, true).ok();
                 {
                     let mut g = backend.lock().unwrap();
                     g.status = EngineStatus::Loading("Indexing macOS filesystem…".to_string());
@@ -3085,15 +3118,35 @@ fn spawn_backend_driver(backend: Arc<Mutex<SharedBackend>>) {
 
         // 2. Live FSEvents consumer loop + background compaction
         if let Some(watcher) = watcher {
-            let thumbs_prefix = {
+            let glint_cache_prefix = {
                 let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-                format!("{home}/.cache/glint/thumbs")
+                format!("{home}/.cache/glint")
             };
             let rx = watcher.receiver();
-            while let Ok(batch) = rx.recv() {
-                let only_glint_thumbs = !batch.full_rescan_needed
-                    && batch.must_rescan_roots.iter().all(|p| p.starts_with(&thumbs_prefix))
-                    && batch.dirty_dirs.iter().all(|p| p.starts_with(&thumbs_prefix));
+            while let Ok(mut batch) = rx.recv() {
+                // Drain any immediately queued batches into one coalesced batch to avoid redundant work.
+                while let Ok(more) = rx.try_recv() {
+                    batch.dirty_files.extend(more.dirty_files);
+                    batch.dirty_dirs.extend(more.dirty_dirs);
+                    batch.must_rescan_roots.extend(more.must_rescan_roots);
+                    batch.full_rescan_needed |= more.full_rescan_needed;
+                    if more.max_event_id > batch.max_event_id {
+                        batch.max_event_id = more.max_event_id;
+                    }
+                }
+                let only_glint_cache = !batch.full_rescan_needed
+                    && batch
+                        .must_rescan_roots
+                        .iter()
+                        .all(|p| p.starts_with(&glint_cache_prefix))
+                    && batch
+                        .dirty_files
+                        .iter()
+                        .all(|p| p.starts_with(&glint_cache_prefix))
+                    && batch
+                        .dirty_dirs
+                        .iter()
+                        .all(|p| p.starts_with(&glint_cache_prefix));
                 if let Ok(rep) = live.apply_fsevent_batch(&batch) {
                     if rep.added > 0 || rep.removed > 0 || rep.modified > 0 {
                         let v = live.view();
@@ -3106,11 +3159,20 @@ fn spawn_backend_driver(backend: Arc<Mutex<SharedBackend>>) {
                         g.status = EngineStatus::Live {
                             total_indexed: approx_total,
                         };
-                        if !only_glint_thumbs {
+                        if !only_glint_cache {
                             g.needs_ui_refresh = true;
                         }
                     }
-                    if live.needs_compaction() {
+                    if live.needs_full_rescan() {
+                        run_full_reindex(&backend);
+                        // Drain any stale queued batches already covered by the fresh walk watermark.
+                        let fresh_ev = live.last_fsevent_id();
+                        while let Ok(stale) = rx.try_recv() {
+                            if stale.max_event_id > fresh_ev && !stale.full_rescan_needed {
+                                let _ = live.apply_fsevent_batch(&stale);
+                            }
+                        }
+                    } else if live.needs_compaction() {
                         if let Ok(new_snap) = live.compact_to_disk(&db_path) {
                             let mut g = backend.lock().unwrap();
                             g.status = EngineStatus::Live {

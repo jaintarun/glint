@@ -22,6 +22,7 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use regex::{Regex, RegexBuilder};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -38,13 +39,250 @@ use crate::snapshot::{
 };
 use crate::walk::{
     DirListing, FLAG_ATTRS_UNKNOWN, FLAG_DATALESS, FLAG_FIRMLINK, FLAG_HIDDEN, FLAG_SIZE_VALID,
-    KIND_DIR, KIND_FILE, NONE, RawEntry, WalkResult, WalkStats, list_single_dir, scan_root,
+    KIND_DIR, KIND_FILE, KIND_LINK, KIND_OTHER, NONE, RawEntry, WalkResult, WalkStats,
+    list_single_dir, scan_root,
 };
 
 const DELTA_TOTAL_COMPACT_THRESHOLD: usize = 64_000;
 const META_OVERRIDES_COMPACT_THRESHOLD: usize = 32_768;
 const DETACHED_DIRS_COMPACT_THRESHOLD: usize = 256;
 const LIVE_TOP_K_INITIAL: usize = 4_096;
+
+/// Exponential backoff bounds for permission-denied directories (`EPERM` TCC / `EACCES` POSIX).
+const EPERM_INITIAL_COOLDOWN: Duration = Duration::from_secs(300); // 5 min
+const EPERM_MAX_COOLDOWN: Duration = Duration::from_secs(1800);    // 30 min
+const EACCES_INITIAL_COOLDOWN: Duration = Duration::from_secs(60); // 1 min
+const EACCES_MAX_COOLDOWN: Duration = Duration::from_secs(600);    // 10 min
+/// Rate-limit `lstat(2)` existence/mode probes on TCC-denied directories (0 TCC cost).
+const EPERM_STAT_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+/// Maximum number of expired permission-denied entries re-probed per FSEvents batch.
+const MAX_DENIED_PROBES_PER_BATCH: usize = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirPermFingerprint {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    ino: u64,
+}
+
+#[derive(Clone, Debug)]
+struct DeniedDirRecord {
+    errno: i32,
+    recursive: bool,
+    next_probe_at: Instant,
+    next_stat_check_at: Instant,
+    cooldown: Duration,
+    last_stat: Option<DirPermFingerprint>,
+}
+
+/// Runtime permission-denied cache owned by `LiveIndex` behind `writer_lock`.
+///
+/// Prevents macOS TCC (`EPERM`) and POSIX (`EACCES`) permission-check storms:
+/// - Tracks denied directories with exponential backoff (`5m -> 30m` for `EPERM`).
+/// - Suppresses descendant paths under `EPERM`-denied ancestor directories in O(depth).
+/// - Uses `lstat(2)` permission fingerprinting (`mode, uid, gid, ino` — zero `tccd` IPC)
+///   so `chmod` / `chown` / replacement / deletion immediately invalidates the cache.
+#[derive(Default)]
+struct DeniedDirCache {
+    entries: FxHashMap<String, DeniedDirRecord>,
+}
+
+impl DeniedDirCache {
+    fn record_denied(
+        &mut self,
+        logical: &str,
+        disk_path: &str,
+        errno: i32,
+        recursive: bool,
+        now: Instant,
+    ) -> Option<DirPermFingerprint> {
+        let stat_fp = lstat_perm_fingerprint(disk_path).ok().flatten();
+        let max_cd = if errno == libc::EPERM {
+            EPERM_MAX_COOLDOWN
+        } else {
+            EACCES_MAX_COOLDOWN
+        };
+        let init_cd = if errno == libc::EPERM {
+            EPERM_INITIAL_COOLDOWN
+        } else {
+            EACCES_INITIAL_COOLDOWN
+        };
+        if let Some(rec) = self.entries.get_mut(logical) {
+            rec.errno = errno;
+            rec.recursive |= recursive;
+            rec.last_stat = stat_fp;
+            rec.cooldown = (rec.cooldown * 2).min(max_cd);
+            rec.next_probe_at = now + rec.cooldown;
+            rec.next_stat_check_at = now + EPERM_STAT_CHECK_INTERVAL;
+        } else {
+            self.entries.insert(
+                logical.to_string(),
+                DeniedDirRecord {
+                    errno,
+                    recursive,
+                    next_probe_at: now + init_cd,
+                    next_stat_check_at: now + EPERM_STAT_CHECK_INTERVAL,
+                    cooldown: init_cd,
+                    last_stat: stat_fp,
+                },
+            );
+        }
+        stat_fp
+    }
+
+    fn invalidate(&mut self, logical: &str) {
+        self.entries.remove(logical);
+    }
+
+    fn invalidate_subtree(&mut self, logical: &str) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let prefix = if logical == "/" {
+            "/".to_string()
+        } else {
+            format!("{logical}/")
+        };
+        self.entries
+            .retain(|k, _| k != logical && !k.starts_with(&prefix));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Returns `true` if `logical` should be skipped right now without calling `open(2)`/`list_single_dir`.
+    fn should_skip(
+        &mut self,
+        logical: &str,
+        disk_path: &str,
+        now: Instant,
+        probe_budget: &mut usize,
+    ) -> bool {
+        if let Some(rec) = self.entries.get_mut(logical) {
+            if rec.errno == libc::EACCES {
+                // Cheap `lstat(2)` (zero TCC cost) detects chmod / chown / replacement / deletion immediately.
+                match lstat_perm_fingerprint(disk_path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        self.entries.remove(logical);
+                        return false;
+                    }
+                    Ok(Some(fp)) if Some(fp) != rec.last_stat => {
+                        self.entries.remove(logical);
+                        return false;
+                    }
+                    _ => {}
+                }
+                if now >= rec.next_probe_at && *probe_budget > 0 {
+                    *probe_budget -= 1;
+                    return false;
+                }
+                return true;
+            } else {
+                // `EPERM` (macOS TCC / SIP denial): rate-limit even `lstat` checks, and suppress `open`
+                // until backoff expires or mode/owner/inode changes.
+                if now >= rec.next_stat_check_at {
+                    rec.next_stat_check_at = now + EPERM_STAT_CHECK_INTERVAL;
+                    match lstat_perm_fingerprint(disk_path) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            self.entries.remove(logical);
+                            return false;
+                        }
+                        Ok(Some(fp)) if Some(fp) != rec.last_stat => {
+                            self.entries.remove(logical);
+                            return false;
+                        }
+                        _ => {}
+                    }
+                }
+                if now >= rec.next_probe_at && *probe_budget > 0 {
+                    *probe_budget -= 1;
+                    return false;
+                }
+                return true;
+            }
+        }
+
+        // Ancestor `EPERM` suppression: if an enclosing container/directory is currently TCC-denied,
+        // avoid opening its descendant paths and hammering `tccd`.
+        let mut cur = logical;
+        while let Some(slash) = cur.rfind('/') {
+            let anc = if slash == 0 { "/" } else { &cur[..slash] };
+            if let Some(rec) = self.entries.get(anc) {
+                if rec.errno == libc::EPERM && now < rec.next_probe_at {
+                    return true;
+                }
+            }
+            if slash == 0 {
+                break;
+            }
+            cur = anc;
+        }
+
+        false
+    }
+}
+
+/// Diagnostic counters exposed by `LiveIndex::metrics()` for performance verification & tests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveMetrics {
+    pub batches_applied: u64,
+    pub dirs_enumerated: u64,
+    pub files_stat_updated: u64,
+    pub large_dir_debounced: u64,
+    pub permission_denials: u64,
+    pub denied_cache_hits: u64,
+    pub denied_dirs_cached: usize,
+    pub pending_dirty_dirs: usize,
+}
+
+const LARGE_DIR_ENTRY_THRESHOLD: usize = 4_000;
+const HUGE_DIR_ENTRY_THRESHOLD: usize = 25_000;
+const LARGE_DIR_RELIST_COOLDOWN: Duration = Duration::from_secs(10);
+const HUGE_DIR_RELIST_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct WriterState {
+    denied_cache: DeniedDirCache,
+    /// Per-directory cooldown for massive high-churn directories (e.g., 170k-entry Chrome Cache_Data)
+    /// where `dirty_files` already handles individual file updates via O(1) `lstat(2)`.
+    large_dir_next_relist: FxHashMap<String, Instant>,
+    metrics: LiveMetrics,
+}
+
+#[inline]
+fn permission_denied_errno(err: &io::Error) -> Option<i32> {
+    match err.raw_os_error() {
+        Some(libc::EPERM) => Some(libc::EPERM),
+        Some(libc::EACCES) => Some(libc::EACCES),
+        _ => None,
+    }
+}
+
+fn lstat_perm_fingerprint(disk_path: &str) -> io::Result<Option<DirPermFingerprint>> {
+    let cpath = CString::new(disk_path)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::lstat(cpath.as_ptr(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(DirPermFingerprint {
+        mode: st.st_mode as u32,
+        uid: st.st_uid,
+        gid: st.st_gid,
+        ino: st.st_ino,
+    }))
+}
+
+#[inline]
+fn is_user_owned_eacces(errno: i32, stat_fp: Option<DirPermFingerprint>) -> bool {
+    if errno != libc::EACCES {
+        return false;
+    }
+    let euid = unsafe { libc::geteuid() };
+    stat_fp.is_some_and(|fp| fp.uid == euid)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntryMetaOverride {
@@ -245,11 +483,13 @@ fn cmp_dfs_path(
 
 #[derive(Clone)]
 pub struct OverlayState {
-    pub effective_tombstones: Vec<u64>,
+    /// Copy-on-write tombstones for `base` entries (`Arc::make_mut` avoids copying 1.7 MiB when no base entry is deleted).
+    pub effective_tombstones: Arc<Vec<u64>>,
     pub tombstoned_count: usize,
     pub detached_dirs: FxHashSet<u32>,
     pub meta_overrides: FxHashMap<u32, EntryMetaOverride>,
-    pub delta_entries: Vec<DeltaEntry>,
+    /// Copy-on-write delta entries (`Arc<DeltaEntry>` avoids deep-cloning Strings on every overlay publish).
+    pub delta_entries: Vec<Arc<DeltaEntry>>,
     pub alive_delta_count: usize,
     /// Exact raw full path -> delta index (supports case-only renames cleanly!).
     pub raw_path_to_delta: FxHashMap<String, usize>,
@@ -259,14 +499,14 @@ pub struct OverlayState {
     pub last_fsevent_id: u64,
     /// True if FSEvents reported history wrap / root change / UUID mismatch.
     pub needs_full_rescan: bool,
-    /// Directories whose relist/subtree walk failed or was incomplete: `logical_path -> recursive`.
+    /// Directories whose relist/subtree walk failed transiently or had user-owned `EACCES`: `logical_path -> recursive`.
     pub pending_dirty_dirs: FxHashMap<String, bool>,
 }
 
 impl OverlayState {
     pub fn empty_for(base: &Snapshot) -> Self {
         Self {
-            effective_tombstones: vec![0u64; base.num_entries().div_ceil(64)],
+            effective_tombstones: Arc::new(vec![0u64; base.num_entries().div_ceil(64)]),
             tombstoned_count: 0,
             detached_dirs: FxHashSet::default(),
             meta_overrides: FxHashMap::default(),
@@ -299,7 +539,7 @@ impl OverlayState {
         if w < self.effective_tombstones.len() {
             let bit = 1u64 << (idx & 63);
             if self.effective_tombstones[w] & bit == 0 {
-                self.effective_tombstones[w] |= bit;
+                Arc::make_mut(&mut self.effective_tombstones)[w] |= bit;
                 self.tombstoned_count += 1;
             }
         }
@@ -325,7 +565,11 @@ impl OverlayState {
         let e = base.dir_end()[d] as usize;
         if s < e {
             let before = count_ones_range(&self.effective_tombstones, s, e);
-            fill_bit_range(&mut self.effective_tombstones, s, e);
+            fill_bit_range(
+                Arc::make_mut(&mut self.effective_tombstones).as_mut_slice(),
+                s,
+                e,
+            );
             self.tombstoned_count += (e - s) - before;
             if !self.meta_overrides.is_empty() {
                 self.meta_overrides
@@ -337,14 +581,14 @@ impl OverlayState {
     fn upsert_delta(&mut self, entry: DeltaEntry) -> usize {
         if let Some(&old_idx) = self.raw_path_to_delta.get(&entry.raw_full_path) {
             if self.delta_entries[old_idx].alive {
-                self.delta_entries[old_idx] = entry;
+                self.delta_entries[old_idx] = Arc::new(entry);
                 return old_idx;
             }
         }
         let idx = self.delta_entries.len();
         let rpath = entry.raw_full_path.clone();
         let rdir = entry.dir_path.clone();
-        self.delta_entries.push(entry);
+        self.delta_entries.push(Arc::new(entry));
         self.alive_delta_count += 1;
         self.raw_path_to_delta.insert(rpath, idx);
         self.dir_to_delta_children.entry(rdir).or_default().push(idx);
@@ -363,7 +607,7 @@ impl OverlayState {
                 continue;
             }
             if de.folded_full_path == folded_path || de.folded_full_path.starts_with(&prefix) {
-                de.alive = false;
+                Arc::make_mut(de).alive = false;
                 self.alive_delta_count = self.alive_delta_count.saturating_sub(1);
             }
         }
@@ -381,7 +625,7 @@ impl OverlayState {
                 continue;
             }
             if de.folded_full_path.starts_with(&prefix) {
-                de.alive = false;
+                Arc::make_mut(de).alive = false;
                 self.alive_delta_count = self.alive_delta_count.saturating_sub(1);
             }
         }
@@ -408,6 +652,9 @@ pub struct ReconcileReport {
 /// Coalesced filesystem event batch produced by `fsevents.rs` (or tests).
 #[derive(Clone, Debug, Default)]
 pub struct FsEventBatch {
+    /// Non-directory file paths that can be reconciled incrementally via `lstat(2)` without
+    /// enumerating the entire parent directory (critical for 100k+ entry cache/temp directories).
+    pub dirty_files: Vec<String>,
     pub dirty_dirs: Vec<String>,
     pub must_rescan_roots: Vec<String>,
     pub full_rescan_needed: bool,
@@ -457,7 +704,8 @@ impl LiveStoredSearch {
 pub struct LiveIndex {
     index_root: String,
     current: RwLock<Arc<IndexView>>,
-    writer_lock: Mutex<()>,
+    writer_state: Mutex<WriterState>,
+    last_fsevent_id: AtomicU64,
     next_handle: AtomicU64,
     handles: Mutex<HashMap<SearchHandle, Arc<Mutex<LiveStoredSearch>>>>,
 }
@@ -469,6 +717,7 @@ impl LiveIndex {
 
     pub fn new_for_root(base: Arc<Snapshot>, root: &str) -> Self {
         let index_root = normalize_dir_path(root);
+        let init_ev = base.header.fsevent_id;
         let base_engine = Arc::new(SearchEngine::new(Arc::clone(&base)));
         let overlay = Arc::new(OverlayState::empty_for(&base));
         let view = Arc::new(IndexView {
@@ -480,7 +729,8 @@ impl LiveIndex {
         Self {
             index_root,
             current: RwLock::new(view),
-            writer_lock: Mutex::new(()),
+            writer_state: Mutex::new(WriterState::default()),
+            last_fsevent_id: AtomicU64::new(init_ev),
             next_handle: AtomicU64::new(1),
             handles: Mutex::new(HashMap::new()),
         }
@@ -495,11 +745,25 @@ impl LiveIndex {
     }
 
     pub fn last_fsevent_id(&self) -> u64 {
-        self.current.read().unwrap().overlay.last_fsevent_id
+        self.last_fsevent_id.load(AtomicOrdering::Acquire)
     }
 
     pub fn needs_full_rescan(&self) -> bool {
         self.current.read().unwrap().overlay.needs_full_rescan
+    }
+
+    /// Return a snapshot of live FSEvents & permission-denied cache counters.
+    pub fn metrics(&self) -> LiveMetrics {
+        let ws = self.writer_state.lock().unwrap();
+        let mut m = ws.metrics.clone();
+        m.denied_dirs_cached = ws.denied_cache.entries.len();
+        m.pending_dirty_dirs = self.current.read().unwrap().overlay.pending_dirty_dirs.len();
+        m
+    }
+
+    /// Clear the permission-denied directory cache (e.g. after user grants permissions or triggers Reindex).
+    pub fn clear_denied_cache(&self) {
+        self.writer_state.lock().unwrap().denied_cache.clear();
     }
 
     /// True if overlay size (including dead entries!), metadata overrides, tombstones, detached dirs,
@@ -528,13 +792,24 @@ impl LiveIndex {
 
     /// Relist ONE directory from disk via `getattrlistbulk(2)` and diff it against the live view.
     pub fn reconcile_dir_from_disk(&self, abs_dir_path: &str) -> io::Result<ReconcileReport> {
-        let _guard = self.writer_lock.lock().unwrap();
+        let mut ws = self.writer_state.lock().unwrap();
         let Some(logical_dir) = self.disk_to_logical(abs_dir_path) else {
             return Ok(ReconcileReport::default());
         };
         if self.index_root == "/" && is_excluded_root_path(&logical_dir) {
             return Ok(ReconcileReport::default());
         }
+        let now = Instant::now();
+        let mut probe_budget = MAX_DENIED_PROBES_PER_BATCH;
+        let disk_dir = logical_to_disk(&self.index_root, &logical_dir);
+        if ws
+            .denied_cache
+            .should_skip(&logical_dir, &disk_dir, now, &mut probe_budget)
+        {
+            ws.metrics.denied_cache_hits += 1;
+            return Ok(ReconcileReport::default());
+        }
+
         let view = self.view();
         let mut next_overlay = (*view.overlay).clone();
         let report = reconcile_single_dir_into(
@@ -543,6 +818,9 @@ impl LiveIndex {
             &self.index_root,
             &logical_dir,
             false,
+            &mut ws,
+            now,
+            &mut probe_budget,
         )?;
         if report.skipped_incomplete {
             next_overlay.mark_pending(logical_dir, false);
@@ -558,44 +836,251 @@ impl LiveIndex {
     /// Apply a coalesced batch of FSEvents atomically as one view update.
     ///
     /// Gate 2 P0 watermark rule: `last_fsevent_id` advances ONLY when `!needs_full_rescan`,
-    /// no directory/subtree walk failed or returned incomplete, and `pending_dirty_dirs` is empty!
+    /// no directory/subtree walk failed transiently or had user-owned `EACCES`, and
+    /// `pending_dirty_dirs` is empty! Persistent macOS TCC (`EPERM`) and root-owned `EACCES`
+    /// directories are cached in `DeniedDirCache` with exponential backoff + `lstat` change
+    /// detection so they never cause permission-check storms or wedge the watermark.
     pub fn apply_fsevent_batch(&self, batch: &FsEventBatch) -> io::Result<ReconcileReport> {
-        let _guard = self.writer_lock.lock().unwrap();
+        let mut ws = self.writer_state.lock().unwrap();
+        ws.metrics.batches_applied += 1;
+
         let view = self.view();
+        let cur_ev = self.last_fsevent_id.load(AtomicOrdering::Acquire);
         let mut total = ReconcileReport::default();
 
         let has_work = batch.full_rescan_needed
+            || !batch.dirty_files.is_empty()
             || !batch.dirty_dirs.is_empty()
             || !batch.must_rescan_roots.is_empty()
             || !view.overlay.pending_dirty_dirs.is_empty();
-        if !has_work && batch.max_event_id <= view.overlay.last_fsevent_id {
+        if !has_work && batch.max_event_id <= cur_ev {
+            return Ok(total);
+        }
+
+        let now = Instant::now();
+        let mut probe_budget = MAX_DENIED_PROBES_PER_BATCH;
+
+        // Pre-filter worklist BEFORE cloning OverlayState so pure-cached/no-op batches allocate nothing!
+        let mut seen: FxHashMap<String, bool> = FxHashMap::default();
+        let mut pending_to_run: Vec<(String, bool)> = Vec::new();
+        for (logical, &was_recursive) in &view.overlay.pending_dirty_dirs {
+            let disk_dir = logical_to_disk(&self.index_root, logical);
+            if ws
+                .denied_cache
+                .should_skip(logical, &disk_dir, now, &mut probe_budget)
+            {
+                ws.metrics.denied_cache_hits += 1;
+                total.skipped_incomplete = true;
+                seen.insert(logical.clone(), was_recursive);
+            } else {
+                seen.insert(logical.clone(), was_recursive);
+                pending_to_run.push((logical.clone(), was_recursive));
+            }
+        }
+
+        let mut dirty_logical: Vec<String> = batch
+            .dirty_dirs
+            .iter()
+            .filter_map(|d| self.disk_to_logical(d))
+            .filter(|l| !(self.index_root == "/" && is_excluded_root_path(l)))
+            .collect();
+        dirty_logical.sort_by_key(|p| p.matches('/').count());
+        let mut dirty_to_run: Vec<String> = Vec::new();
+        for logical in dirty_logical {
+            if seen.contains_key(&logical) {
+                continue;
+            }
+            seen.insert(logical.clone(), false);
+            let disk_dir = logical_to_disk(&self.index_root, &logical);
+            if ws
+                .denied_cache
+                .should_skip(&logical, &disk_dir, now, &mut probe_budget)
+            {
+                ws.metrics.denied_cache_hits += 1;
+                continue;
+            }
+            // Adaptive debounce for massive high-churn directories (e.g. 170k-entry Chrome Cache_Data
+            // or 10k-entry /var/folders/.../T) — individual file events still update in ~2µs via `dirty_files`!
+            if let Some(&next_allowed) = ws.large_dir_next_relist.get(&logical) {
+                if now < next_allowed {
+                    ws.metrics.large_dir_debounced += 1;
+                    continue;
+                }
+            } else if let Some(bid) = lookup_base_dir_exact_raw(&view.base, &logical) {
+                let direct_count = (view.base.dir_start()[bid as usize + 1] as usize)
+                    .saturating_sub(view.base.dir_start()[bid as usize] as usize);
+                if direct_count >= HUGE_DIR_ENTRY_THRESHOLD {
+                    ws.large_dir_next_relist
+                        .insert(logical.clone(), now + HUGE_DIR_RELIST_COOLDOWN);
+                    if !batch.dirty_files.is_empty() {
+                        ws.metrics.large_dir_debounced += 1;
+                        continue;
+                    }
+                } else if direct_count >= LARGE_DIR_ENTRY_THRESHOLD {
+                    ws.large_dir_next_relist
+                        .insert(logical.clone(), now + LARGE_DIR_RELIST_COOLDOWN);
+                }
+            }
+            dirty_to_run.push(logical);
+        }
+
+        // Deduplicate & pre-filter single-file incremental updates (skip files whose parent is
+        // already scheduled for full dir reconcile or currently suppressed by `denied_cache`).
+        let mut files_to_run: Vec<String> = Vec::new();
+        let mut files_seen: FxHashSet<String> = FxHashSet::default();
+        for raw_f in &batch.dirty_files {
+            let Some(logical_f) = self.disk_to_logical(raw_f) else {
+                continue;
+            };
+            if logical_f == "/" || (self.index_root == "/" && is_excluded_root_path(&logical_f)) {
+                continue;
+            }
+            if !files_seen.insert(logical_f.clone()) {
+                continue;
+            }
+            let parent_logical = Path::new(&logical_f)
+                .parent()
+                .and_then(|p| p.to_str())
+                .map(normalize_dir_path)
+                .unwrap_or_else(|| "/".to_string());
+            // If parent dir is already going to be fully listed in this batch, skip redundant lstat!
+            if dirty_to_run.iter().any(|d| d == &parent_logical)
+                || pending_to_run.iter().any(|(d, _)| d == &parent_logical)
+            {
+                continue;
+            }
+            let parent_disk = logical_to_disk(&self.index_root, &parent_logical);
+            if ws
+                .denied_cache
+                .should_skip(&parent_logical, &parent_disk, now, &mut probe_budget)
+            {
+                ws.metrics.denied_cache_hits += 1;
+                continue;
+            }
+            files_to_run.push(logical_f);
+        }
+
+        let mut rescan_to_run: Vec<String> = Vec::new();
+        let mut rescan_seen: FxHashSet<String> = FxHashSet::default();
+        let mut promoted_full_rescan = batch.full_rescan_needed;
+        for root in &batch.must_rescan_roots {
+            let Some(logical) = self.disk_to_logical(root) else {
+                continue;
+            };
+            if self.index_root == "/" && is_excluded_root_path(&logical) {
+                continue;
+            }
+            // Promoting massive subtrees (>50k base entries, e.g. `/` or `/Users` on MustScanSubDirs)
+            // to parallel `needs_full_rescan` avoids minutes-long single-threaded recursive diffs.
+            if view.base.num_entries() > 50_000 {
+                let subtree_too_large = if logical == "/" {
+                    true
+                } else if let Some(bid) = lookup_base_dir_exact_raw(&view.base, &logical) {
+                    let s = view.base.dir_start()[bid as usize] as usize;
+                    let e = view.base.dir_end()[bid as usize] as usize;
+                    e.saturating_sub(s) > 50_000
+                } else {
+                    false
+                };
+                if subtree_too_large {
+                    promoted_full_rescan = true;
+                    continue;
+                }
+            }
+            if !rescan_seen.insert(logical.clone()) {
+                continue;
+            }
+            let disk_dir = logical_to_disk(&self.index_root, &logical);
+            if ws
+                .denied_cache
+                .should_skip(&logical, &disk_dir, now, &mut probe_budget)
+            {
+                ws.metrics.denied_cache_hits += 1;
+                continue;
+            }
+            rescan_to_run.push(logical);
+        }
+
+        // Fast path: nothing to enumerate and no full-rescan flag -> bump atomic watermark only (0 clones!)
+        if !promoted_full_rescan
+            && pending_to_run.is_empty()
+            && dirty_to_run.is_empty()
+            && files_to_run.is_empty()
+            && rescan_to_run.is_empty()
+        {
+            if !view.overlay.needs_full_rescan
+                && !total.skipped_incomplete
+                && view.overlay.pending_dirty_dirs.is_empty()
+                && batch.max_event_id > cur_ev
+            {
+                self.last_fsevent_id
+                    .store(batch.max_event_id, AtomicOrdering::Release);
+            }
             return Ok(total);
         }
 
         let mut next_overlay = (*view.overlay).clone();
         let mut state_changed = false;
 
-        if batch.full_rescan_needed {
+        if promoted_full_rescan {
             next_overlay.needs_full_rescan = true;
             total.full_rescan_flagged = true;
             state_changed = true;
         }
 
-        // Deduplicate dirty directories (retry previously pending dirs WITH their preserved `recursive` flag!)
-        let mut seen: FxHashMap<String, bool> = FxHashMap::default();
-        let pending_retry: Vec<(String, bool)> = next_overlay
-            .pending_dirty_dirs
-            .iter()
-            .map(|(k, &r)| (k.clone(), r))
-            .collect();
-        for (logical, was_recursive) in pending_retry {
-            seen.insert(logical.clone(), was_recursive);
+        // Fast O(1) incremental single-file reconciliation (`lstat` + binary search, 0 dir enumerations!)
+        let mut fallback_dirs: Vec<String> = Vec::new();
+        for logical_file in files_to_run {
+            match reconcile_single_file_into(
+                &view.base,
+                &mut next_overlay,
+                &self.index_root,
+                &logical_file,
+                &mut ws,
+            ) {
+                Ok(Some(r)) => {
+                    total.added += r.added;
+                    total.removed += r.removed;
+                    total.modified += r.modified;
+                    state_changed |= r.added > 0 || r.removed > 0 || r.modified > 0;
+                }
+                Ok(None) => {
+                    // Fallback to parent directory reconcile (e.g., became a dir or parent not live yet)
+                    let parent = Path::new(&logical_file)
+                        .parent()
+                        .and_then(|p| p.to_str())
+                        .map(normalize_dir_path)
+                        .unwrap_or_else(|| "/".to_string());
+                    if !seen.contains_key(&parent) {
+                        seen.insert(parent.clone(), false);
+                        fallback_dirs.push(parent);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        for parent in fallback_dirs {
+            let disk_dir = logical_to_disk(&self.index_root, &parent);
+            if ws
+                .denied_cache
+                .should_skip(&parent, &disk_dir, now, &mut probe_budget)
+            {
+                ws.metrics.denied_cache_hits += 1;
+                continue;
+            }
+            dirty_to_run.push(parent);
+        }
+
+        for (logical, was_recursive) in pending_to_run {
             match reconcile_single_dir_into(
                 &view.base,
                 &mut next_overlay,
                 &self.index_root,
                 &logical,
                 was_recursive,
+                &mut ws,
+                now,
+                &mut probe_budget,
             ) {
                 Ok(r) => {
                     total.added += r.added;
@@ -606,7 +1091,8 @@ impl LiveIndex {
                     } else {
                         next_overlay.pending_dirty_dirs.remove(&logical);
                     }
-                    state_changed |= r.added > 0 || r.removed > 0 || r.modified > 0 || !r.skipped_incomplete;
+                    state_changed |=
+                        r.added > 0 || r.removed > 0 || r.modified > 0 || !r.skipped_incomplete;
                 }
                 Err(_) => {
                     total.skipped_incomplete = true;
@@ -614,21 +1100,17 @@ impl LiveIndex {
             }
         }
 
-        // Process dirty dirs shallowest-first so parent renames/case-changes run BEFORE stale child paths!
-        let mut dirty_logical: Vec<String> = batch
-            .dirty_dirs
-            .iter()
-            .filter_map(|d| self.disk_to_logical(d))
-            .filter(|l| !(self.index_root == "/" && is_excluded_root_path(l)))
-            .collect();
-        dirty_logical.sort_by_key(|p| p.matches('/').count());
-
-        for logical in dirty_logical {
-            if seen.contains_key(&logical) {
-                continue;
-            }
-            seen.insert(logical.clone(), false);
-            match reconcile_single_dir_into(&view.base, &mut next_overlay, &self.index_root, &logical, false) {
+        for logical in dirty_to_run {
+            match reconcile_single_dir_into(
+                &view.base,
+                &mut next_overlay,
+                &self.index_root,
+                &logical,
+                false,
+                &mut ws,
+                now,
+                &mut probe_budget,
+            ) {
                 Ok(r) => {
                     total.added += r.added;
                     total.removed += r.removed;
@@ -649,14 +1131,17 @@ impl LiveIndex {
             }
         }
 
-        for root in &batch.must_rescan_roots {
-            let Some(logical) = self.disk_to_logical(root) else {
-                continue;
-            };
-            if self.index_root == "/" && is_excluded_root_path(&logical) {
-                continue;
-            }
-            match reconcile_single_dir_into(&view.base, &mut next_overlay, &self.index_root, &logical, true) {
+        for logical in rescan_to_run {
+            match reconcile_single_dir_into(
+                &view.base,
+                &mut next_overlay,
+                &self.index_root,
+                &logical,
+                true,
+                &mut ws,
+                now,
+                &mut probe_budget,
+            ) {
                 Ok(r) => {
                     total.added += r.added;
                     total.removed += r.removed;
@@ -664,8 +1149,10 @@ impl LiveIndex {
                     if r.skipped_incomplete {
                         total.skipped_incomplete = true;
                         next_overlay.mark_pending(logical, true);
+                        state_changed = true;
+                    } else {
+                        state_changed |= r.added > 0 || r.removed > 0 || r.modified > 0;
                     }
-                    state_changed = true;
                 }
                 Err(_) => {
                     total.skipped_incomplete = true;
@@ -679,10 +1166,13 @@ impl LiveIndex {
         if !next_overlay.needs_full_rescan
             && !total.skipped_incomplete
             && next_overlay.pending_dirty_dirs.is_empty()
-            && batch.max_event_id > next_overlay.last_fsevent_id
+            && batch.max_event_id > cur_ev
         {
-            next_overlay.last_fsevent_id = batch.max_event_id;
-            state_changed = true;
+            self.last_fsevent_id
+                .store(batch.max_event_id, AtomicOrdering::Release);
+            if state_changed {
+                next_overlay.last_fsevent_id = batch.max_event_id;
+            }
         }
 
         if state_changed {
@@ -694,11 +1184,12 @@ impl LiveIndex {
     /// Compact the logical live view into a fresh `GLT1` v2 snapshot on disk (`0600` atomic publish),
     /// mmap it, and swap the live view atomically with `generation + 1` and an empty overlay.
     pub fn compact_to_disk(&self, path: &Path) -> io::Result<Arc<Snapshot>> {
-        let _guard = self.writer_lock.lock().unwrap();
+        let _ws = self.writer_state.lock().unwrap();
         let view = self.view();
         let walk = materialize_logical_walk(&view.base, &view.overlay);
+        let cur_ev = self.last_fsevent_id.load(AtomicOrdering::Acquire);
         let meta = SnapshotBuildMeta {
-            fsevent_id: view.overlay.last_fsevent_id,
+            fsevent_id: cur_ev,
             generation: view.base.header.generation.saturating_add(1),
             volume_uuid: view.base.header.volume_uuid,
         };
@@ -706,6 +1197,7 @@ impl LiveIndex {
         let new_snap = Arc::new(Snapshot::open_mmap(path)?);
         let new_engine = Arc::new(SearchEngine::new(Arc::clone(&new_snap)));
         let mut new_overlay = OverlayState::empty_for(&new_snap);
+        new_overlay.last_fsevent_id = cur_ev;
         // Preserve any unresolved rescan/pending state across compaction!
         new_overlay.needs_full_rescan = view.overlay.needs_full_rescan;
         new_overlay.pending_dirty_dirs = view.overlay.pending_dirty_dirs.clone();
@@ -726,8 +1218,11 @@ impl LiveIndex {
         new_snap: Arc<Snapshot>,
         buffered_batches: &[FsEventBatch],
     ) -> io::Result<()> {
-        let _guard = self.writer_lock.lock().unwrap();
+        let mut ws = self.writer_state.lock().unwrap();
+        ws.denied_cache.clear();
+        ws.large_dir_next_relist.clear();
         let old_ver = self.view().version;
+        let new_ev = new_snap.header.fsevent_id;
         let new_engine = Arc::new(SearchEngine::new(Arc::clone(&new_snap)));
         let new_overlay = OverlayState::empty_for(&new_snap);
         let new_view = Arc::new(IndexView {
@@ -736,8 +1231,9 @@ impl LiveIndex {
             overlay: Arc::new(new_overlay),
             version: old_ver + 1,
         });
+        self.last_fsevent_id.store(new_ev, AtomicOrdering::Release);
         *self.current.write().unwrap() = new_view;
-        drop(_guard);
+        drop(ws);
 
         for b in buffered_batches {
             let _ = self.apply_fsevent_batch(b)?;
@@ -1308,6 +1804,223 @@ fn lookup_base_dir_exact_raw(base: &Snapshot, logical_dir: &str) -> Option<u32> 
 
 /// True if `norm_dir` exists in the current live view under that EXACT raw path
 /// (either root `"/"`, a non-detached base dir, or an alive delta dir).
+fn lookup_base_child_exact_raw(base: &Snapshot, base_dir_id: u32, raw_name: &str) -> Option<u32> {
+    let seg_fold = fold_bytes(raw_name.as_bytes());
+    let ds = base.dir_start();
+    let names = base.entry_name_id();
+    let start = ds[base_dir_id as usize] as usize;
+    let end = ds[base_dir_id as usize + 1] as usize;
+    let mut lo = start;
+    let mut hi = end;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if base.folded_name(names[mid] as usize) < seg_fold.as_slice() {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut i = lo;
+    while i < end && base.folded_name(names[i] as usize) == seg_fold.as_slice() {
+        if base.raw_name(names[i] as usize) == raw_name.as_bytes() {
+            return Some(i as u32);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Fast O(1) incremental single-file update via `lstat(2)` + O(log M) binary search in `base`.
+/// Returns `Ok(Some(report))` when handled incrementally without enumerating the parent directory,
+/// or `Ok(None)` when the caller should fall back to `reconcile_single_dir_into(parent)`.
+fn reconcile_single_file_into(
+    base: &Snapshot,
+    overlay: &mut OverlayState,
+    index_root: &str,
+    logical_file: &str,
+    ws: &mut WriterState,
+) -> io::Result<Option<ReconcileReport>> {
+    let mut report = ReconcileReport::default();
+    let norm_file = normalize_dir_path(logical_file);
+    if norm_file == "/" {
+        return Ok(None);
+    }
+    let Some(slash) = norm_file.rfind('/') else {
+        return Ok(None);
+    };
+    let norm_dir = if slash == 0 {
+        "/"
+    } else {
+        &norm_file[..slash]
+    };
+    let raw_name = &norm_file[slash + 1..];
+    if raw_name.is_empty() {
+        return Ok(None);
+    }
+
+    // If parent directory isn't live yet, fall back to parent dir reconcile.
+    if norm_dir != "/" && !is_dir_live_exact_raw(base, overlay, norm_dir) {
+        return Ok(None);
+    }
+
+    let disk_file = logical_to_disk(index_root, &norm_file);
+    let Ok(cpath) = CString::new(disk_file.as_bytes()) else {
+        return Ok(None);
+    };
+    ws.metrics.files_stat_updated += 1;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let lstat_rc = unsafe { libc::lstat(cpath.as_ptr(), &mut st) };
+
+    let live_base_e = lookup_base_dir_exact_raw(base, norm_dir).and_then(|bd| {
+        if overlay.detached_dirs.contains(&bd) {
+            return None;
+        }
+        lookup_base_child_exact_raw(base, bd, raw_name)
+            .filter(|&e| !overlay.is_base_tombstoned(e as usize))
+    });
+    let live_delta_di = overlay
+        .raw_path_to_delta
+        .get(&norm_file)
+        .copied()
+        .filter(|&di| overlay.delta_entries[di].alive);
+
+    if lstat_rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::NotFound {
+            // Permission / transient lstat error -> fall back cleanly
+            return Ok(None);
+        }
+        // File removed!
+        if let Some(base_e) = live_base_e {
+            let fl = base.entry_flags()[base_e as usize];
+            if (fl & 0b11) == KIND_DIR {
+                if let Some(child_d) = base.dir_id_for_entry(base_e) {
+                    overlay.detach_base_dir(base, child_d);
+                } else {
+                    overlay.tombstone_base_entry(base_e as usize);
+                }
+            } else {
+                overlay.tombstone_base_entry(base_e as usize);
+            }
+            report.removed += 1;
+        }
+        if let Some(di) = live_delta_di {
+            let fpath = overlay.delta_entries[di].folded_full_path.clone();
+            if overlay.delta_entries[di].is_dir {
+                overlay.remove_delta_subtree(&fpath);
+            } else {
+                Arc::make_mut(&mut overlay.delta_entries[di]).alive = false;
+                overlay.alive_delta_count = overlay.alive_delta_count.saturating_sub(1);
+            }
+            report.removed += 1;
+        }
+        return Ok(Some(report));
+    }
+
+    let file_type = st.st_mode & libc::S_IFMT;
+    if file_type == libc::S_IFDIR {
+        // Entry is actually a directory -> fall back to directory reconcile.
+        return Ok(None);
+    }
+
+    let kind = match file_type {
+        libc::S_IFREG => KIND_FILE,
+        libc::S_IFLNK => KIND_LINK,
+        _ => KIND_OTHER,
+    };
+    let mut kind_flags = kind;
+    if kind == KIND_FILE {
+        kind_flags |= FLAG_SIZE_VALID;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if (st.st_flags & libc::UF_HIDDEN) != 0 {
+            kind_flags |= FLAG_HIDDEN;
+        }
+        if (st.st_flags & 0x4000_0000) != 0 {
+            kind_flags |= FLAG_DATALESS;
+        }
+    }
+    let size = if kind == KIND_FILE {
+        st.st_size.max(0) as u64
+    } else {
+        0
+    };
+    let mtime = st.st_mtime as i64;
+    #[cfg(target_os = "macos")]
+    let crtime = st.st_birthtime as i64;
+    #[cfg(not(target_os = "macos"))]
+    let crtime = st.st_ctime as i64;
+    let inode = st.st_ino;
+
+    if let Some(base_e) = live_base_e {
+        let base_idx = base_e as usize;
+        let cur = overlay
+            .meta_overrides
+            .get(&base_e)
+            .copied()
+            .unwrap_or(EntryMetaOverride {
+                flags: base.entry_flags()[base_idx],
+                size: base.entry_size(base_idx),
+                mtime: base.entry_mtime(base_idx),
+                crtime: base.entry_crtime(base_idx),
+            });
+        if (cur.flags & 0b11) != kind {
+            // Object kind changed (e.g. dir -> file or file -> symlink) -> fall back to parent dir reconcile
+            return Ok(None);
+        }
+        if cur.size != size || cur.mtime != mtime || cur.crtime != crtime || cur.flags != kind_flags {
+            overlay.meta_overrides.insert(
+                base_e,
+                EntryMetaOverride {
+                    flags: kind_flags,
+                    size,
+                    mtime,
+                    crtime,
+                },
+            );
+            report.modified += 1;
+        }
+        return Ok(Some(report));
+    }
+
+    if let Some(di) = live_delta_di {
+        let cur_kind = overlay.delta_entries[di].flags & 0b11;
+        if cur_kind != kind {
+            return Ok(None);
+        }
+        let de_ref = &overlay.delta_entries[di];
+        if de_ref.size != size
+            || de_ref.mtime != mtime
+            || de_ref.crtime != crtime
+            || de_ref.flags != kind_flags
+        {
+            let de = Arc::make_mut(&mut overlay.delta_entries[di]);
+            de.size = size;
+            de.mtime = mtime;
+            de.crtime = crtime;
+            de.flags = kind_flags;
+            report.modified += 1;
+        }
+        return Ok(Some(report));
+    }
+
+    // Brand-new file!
+    overlay.upsert_delta(DeltaEntry::new(
+        base,
+        norm_dir,
+        raw_name,
+        kind_flags,
+        size,
+        mtime,
+        crtime,
+        inode,
+        false,
+    ));
+    report.added += 1;
+    Ok(Some(report))
+}
+
 fn is_dir_live_exact_raw(base: &Snapshot, overlay: &OverlayState, norm_dir: &str) -> bool {
     if norm_dir == "/" {
         return true;
@@ -1329,12 +2042,16 @@ fn is_dir_live_exact_raw(base: &Snapshot, overlay: &OverlayState, norm_dir: &str
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reconcile_single_dir_into(
     base: &Snapshot,
     overlay: &mut OverlayState,
     index_root: &str,
     logical_dir_path: &str,
     recursive: bool,
+    ws: &mut WriterState,
+    now: Instant,
+    probe_budget: &mut usize,
 ) -> io::Result<ReconcileReport> {
     let mut report = ReconcileReport::default();
     let norm_dir = normalize_dir_path(logical_dir_path);
@@ -1349,9 +2066,22 @@ fn reconcile_single_dir_into(
         return Ok(report);
     }
 
+    ws.metrics.dirs_enumerated += 1;
     let listing = match list_single_dir(disk_dir.as_bytes()) {
-        Ok(l) => l,
+        Ok(l) => {
+            ws.denied_cache.invalidate(&norm_dir);
+            // Record adaptive relist debounce for massive high-churn directories
+            if l.entries.len() >= HUGE_DIR_ENTRY_THRESHOLD {
+                ws.large_dir_next_relist
+                    .insert(norm_dir.clone(), now + HUGE_DIR_RELIST_COOLDOWN);
+            } else if l.entries.len() >= LARGE_DIR_ENTRY_THRESHOLD {
+                ws.large_dir_next_relist
+                    .insert(norm_dir.clone(), now + LARGE_DIR_RELIST_COOLDOWN);
+            }
+            l
+        }
         Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {
+            ws.denied_cache.invalidate_subtree(&norm_dir);
             // Gate 2 P0 fix: a directory was replaced by a same-named file/symlink!
             // Detach old base dir & delta descendants, then reconcile the parent dir so the new file is indexed!
             if let Some(base_dir_id) = lookup_base_dir_exact_raw(base, &norm_dir) {
@@ -1367,7 +2097,16 @@ fn reconcile_single_dir_into(
                         .parent()
                         .and_then(|p| p.to_str())
                         .unwrap_or("/");
-                    let pr = reconcile_single_dir_into(base, overlay, index_root, parent, false)?;
+                    let pr = reconcile_single_dir_into(
+                        base,
+                        overlay,
+                        index_root,
+                        parent,
+                        false,
+                        ws,
+                        now,
+                        probe_budget,
+                    )?;
                     report.added += pr.added;
                     report.removed += pr.removed;
                     report.modified += pr.modified;
@@ -1381,6 +2120,7 @@ fn reconcile_single_dir_into(
             return Ok(report);
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            ws.denied_cache.invalidate_subtree(&norm_dir);
             if let Some(base_dir_id) = lookup_base_dir_exact_raw(base, &norm_dir) {
                 if base_dir_id > 0 && !overlay.detached_dirs.contains(&base_dir_id) {
                     overlay.detach_base_dir(base, base_dir_id);
@@ -1392,9 +2132,24 @@ fn reconcile_single_dir_into(
             report.removed += before.saturating_sub(overlay.alive_delta_count);
             return Ok(report);
         }
-        Err(_) => {
-            // EPERM / transient error -> NEVER infer deletions!
-            report.skipped_incomplete = true;
+        Err(e) => {
+            // Permission denied (`EPERM` macOS TCC / `EACCES` POSIX) vs transient error:
+            // NEVER infer deletions! Cache denied paths so we don't cause a TCC permission storm.
+            if let Some(errno) = permission_denied_errno(&e) {
+                ws.metrics.permission_denials += 1;
+                let fp = ws
+                    .denied_cache
+                    .record_denied(&norm_dir, &disk_dir, errno, recursive, now);
+                // Hold the watermark & keep in `pending_dirty_dirs` ONLY for user-owned `EACCES`
+                // (e.g. temporarily `chmod 000` directory); persistent macOS TCC (`EPERM`) and
+                // root-owned system dirs (`EACCES`, uid != euid) stay in `denied_cache` with
+                // exponential backoff + `lstat` change detection without wedging the watermark.
+                if is_user_owned_eacces(errno, fp) {
+                    report.skipped_incomplete = true;
+                }
+            } else {
+                report.skipped_incomplete = true;
+            }
             return Ok(report);
         }
     };
@@ -1441,6 +2196,7 @@ fn reconcile_single_dir_into(
             if !disk_children.contains_key(rname) {
                 let fl = base.entry_flags()[base_e as usize];
                 if (fl & 0b11) == KIND_DIR {
+                    ws.denied_cache.invalidate_subtree(&join_path(&norm_dir, rname));
                     if let Some(child_d) = base.dir_id_for_entry(base_e) {
                         overlay.detach_base_dir(base, child_d);
                     } else {
@@ -1456,9 +2212,10 @@ fn reconcile_single_dir_into(
             if !disk_children.contains_key(rname) {
                 let fpath = overlay.delta_entries[di].folded_full_path.clone();
                 if overlay.delta_entries[di].is_dir {
+                    ws.denied_cache.invalidate_subtree(&join_path(&norm_dir, rname));
                     overlay.remove_delta_subtree(&fpath);
                 } else {
-                    overlay.delta_entries[di].alive = false;
+                    Arc::make_mut(&mut overlay.delta_entries[di]).alive = false;
                     overlay.alive_delta_count = overlay.alive_delta_count.saturating_sub(1);
                 }
                 report.removed += 1;
@@ -1555,7 +2312,7 @@ fn reconcile_single_dir_into(
                 if cur_kind == KIND_DIR {
                     overlay.remove_delta_subtree(&fpath);
                 } else {
-                    overlay.delta_entries[di].alive = false;
+                    Arc::make_mut(&mut overlay.delta_entries[di]).alive = false;
                     overlay.alive_delta_count = overlay.alive_delta_count.saturating_sub(1);
                 }
                 overlay.upsert_delta(DeltaEntry::new(
@@ -1574,12 +2331,13 @@ fn reconcile_single_dir_into(
                     subdirs_to_walk.push(join_path(&norm_dir, raw_name));
                 }
             } else {
-                let de = &mut overlay.delta_entries[di];
-                if de.size != re.size
-                    || de.mtime != re.mtime
-                    || de.crtime != re.crtime
-                    || de.flags != re.kind_flags
+                let de_ref = &overlay.delta_entries[di];
+                if de_ref.size != re.size
+                    || de_ref.mtime != re.mtime
+                    || de_ref.crtime != re.crtime
+                    || de_ref.flags != re.kind_flags
                 {
+                    let de = Arc::make_mut(&mut overlay.delta_entries[di]);
                     de.size = re.size;
                     de.mtime = re.mtime;
                     de.crtime = re.crtime;
@@ -1619,8 +2377,17 @@ fn reconcile_single_dir_into(
     // Gate 2 P0 fix: NEVER swallow failed or incomplete `scan_root` walks — mark pending recursive!
     for sub in subdirs_to_walk {
         let sub_disk = logical_to_disk(index_root, &sub);
+        if ws
+            .denied_cache
+            .should_skip(&sub, &sub_disk, now, probe_budget)
+        {
+            ws.metrics.denied_cache_hits += 1;
+            continue;
+        }
+        ws.metrics.dirs_enumerated += 1;
         match scan_root(sub_disk.as_bytes(), 4) {
             Ok(sub_walk) => {
+                ws.denied_cache.invalidate(&sub);
                 let added = ingest_walk_into_delta(base, overlay, &sub, &sub_walk);
                 report.added += added;
                 if sub_walk.stats.incomplete_listings > 0
@@ -1634,9 +2401,20 @@ fn reconcile_single_dir_into(
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // Transiently deleted before we walked it; next parent event cleans it up.
             }
-            Err(_) => {
-                report.skipped_incomplete = true;
-                overlay.mark_pending(sub, true);
+            Err(e) => {
+                if let Some(errno) = permission_denied_errno(&e) {
+                    ws.metrics.permission_denials += 1;
+                    let fp = ws
+                        .denied_cache
+                        .record_denied(&sub, &sub_disk, errno, true, now);
+                    if is_user_owned_eacces(errno, fp) {
+                        report.skipped_incomplete = true;
+                        overlay.mark_pending(sub, true);
+                    }
+                } else {
+                    report.skipped_incomplete = true;
+                    overlay.mark_pending(sub, true);
+                }
             }
         }
     }
@@ -1644,7 +2422,24 @@ fn reconcile_single_dir_into(
     // 4. Recursive reconcile on MustScanSubDirs
     if recursive {
         for sub in existing_dirs_to_recurse {
-            match reconcile_single_dir_into(base, overlay, index_root, &sub, true) {
+            let sub_disk = logical_to_disk(index_root, &sub);
+            if ws
+                .denied_cache
+                .should_skip(&sub, &sub_disk, now, probe_budget)
+            {
+                ws.metrics.denied_cache_hits += 1;
+                continue;
+            }
+            match reconcile_single_dir_into(
+                base,
+                overlay,
+                index_root,
+                &sub,
+                true,
+                ws,
+                now,
+                probe_budget,
+            ) {
                 Ok(sr) => {
                     report.added += sr.added;
                     report.removed += sr.removed;
@@ -1789,7 +2584,12 @@ fn materialize_logical_walk(base: &Snapshot, overlay: &OverlayState) -> WalkResu
         }
     }
 
-    let mut alive_deltas: Vec<&DeltaEntry> = overlay.delta_entries.iter().filter(|d| d.alive).collect();
+    let mut alive_deltas: Vec<&DeltaEntry> = overlay
+        .delta_entries
+        .iter()
+        .map(|d| d.as_ref())
+        .filter(|d| d.alive)
+        .collect();
     alive_deltas.sort_by_key(|d| d.raw_comps.len());
 
     for de in &alive_deltas {
@@ -2222,5 +3022,59 @@ fn join_path(dir: &str, name: &str) -> String {
         format!("/{name}")
     } else {
         format!("{dir}/{name}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denied_cache_eperm_ancestor_pruning_backoff_and_budget() {
+        let tmp = std::env::temp_dir().join(format!("glint_dc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let container = tmp.join("Containers/com.example.App/Data");
+        let deep = container.join("Library/Caches/WebKit");
+        std::fs::create_dir_all(&deep).unwrap();
+        let c_str = container.to_string_lossy().into_owned();
+        let d_str = deep.to_string_lossy().into_owned();
+
+        let mut cache = DeniedDirCache::default();
+        let t0 = Instant::now();
+        cache.record_denied(&c_str, &c_str, libc::EPERM, false, t0);
+
+        // Immediately after EPERM: exact path AND deep descendant are suppressed!
+        let mut budget = MAX_DENIED_PROBES_PER_BATCH;
+        assert!(cache.should_skip(&c_str, &c_str, t0 + Duration::from_secs(1), &mut budget));
+        assert!(cache.should_skip(&d_str, &d_str, t0 + Duration::from_secs(1), &mut budget));
+        assert_eq!(budget, MAX_DENIED_PROBES_PER_BATCH);
+
+        // Still suppressed at 4m59s (before 5m initial EPERM cooldown)
+        assert!(cache.should_skip(&c_str, &c_str, t0 + Duration::from_secs(299), &mut budget));
+
+        // At 5m01s: 1 probe is allowed (budget consumed), and a second denied dir is still held
+        let t1 = t0 + Duration::from_secs(301);
+        assert!(!cache.should_skip(&c_str, &c_str, t1, &mut budget));
+        assert_eq!(budget, 0);
+
+        // Re-recording EPERM doubles cooldown (5m -> 10m -> 20m -> 30m cap)
+        cache.record_denied(&c_str, &c_str, libc::EPERM, false, t1);
+        let mut b2 = 1;
+        assert!(cache.should_skip(&c_str, &c_str, t1 + Duration::from_secs(599), &mut b2));
+        let t2 = t1 + Duration::from_secs(601);
+        assert!(!cache.should_skip(&c_str, &c_str, t2, &mut b2));
+
+        // Deleting the directory invalidates once stat check interval elapses
+        std::fs::remove_dir_all(&container).unwrap();
+        let mut b3 = 1;
+        assert!(!cache.should_skip(
+            &c_str,
+            &c_str,
+            t2 + EPERM_STAT_CHECK_INTERVAL + Duration::from_secs(1),
+            &mut b3
+        ));
+        assert!(!cache.entries.contains_key(&c_str));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

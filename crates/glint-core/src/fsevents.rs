@@ -14,6 +14,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
+use rustc_hash::FxHashSet;
+
 use crate::overlay::FsEventBatch;
 
 #[cfg(target_os = "macos")]
@@ -34,7 +36,6 @@ mod mac {
     pub const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     pub const K_FS_EVENT_STREAM_EVENT_ID_SINCE_NOW: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 
-    pub const K_CREATE_FLAG_NO_DEFER: FSEventStreamCreateFlags = 0x0000_0002;
     pub const K_CREATE_FLAG_WATCH_ROOT: FSEventStreamCreateFlags = 0x0000_0004;
     pub const K_CREATE_FLAG_IGNORE_SELF: FSEventStreamCreateFlags = 0x0000_0008;
     pub const K_CREATE_FLAG_FILE_EVENTS: FSEventStreamCreateFlags = 0x0000_0010;
@@ -44,7 +45,10 @@ mod mac {
     pub const K_EVENT_FLAG_KERNEL_DROPPED: FSEventStreamEventFlags = 0x0000_0004;
     pub const K_EVENT_FLAG_IDS_WRAPPED: FSEventStreamEventFlags = 0x0000_0008;
     pub const K_EVENT_FLAG_ROOT_CHANGED: FSEventStreamEventFlags = 0x0000_0020;
+    pub const K_EVENT_FLAG_ITEM_RENAMED: FSEventStreamEventFlags = 0x0000_0800;
+    pub const K_EVENT_FLAG_ITEM_IS_FILE: FSEventStreamEventFlags = 0x0001_0000;
     pub const K_EVENT_FLAG_ITEM_IS_DIR: FSEventStreamEventFlags = 0x0002_0000;
+    pub const K_EVENT_FLAG_ITEM_IS_SYMLINK: FSEventStreamEventFlags = 0x0004_0000;
 
     #[repr(C)]
     pub struct CFUUIDBytes {
@@ -223,6 +227,9 @@ extern "C" fn fsevents_callback(
     let ids_slice = unsafe { std::slice::from_raw_parts(event_ids, num_events) };
 
     let mut batch = FsEventBatch::default();
+    let mut seen_dirty_dirs: FxHashSet<String> = FxHashSet::default();
+    let mut seen_dirty_files: FxHashSet<String> = FxHashSet::default();
+    let mut seen_rescan: FxHashSet<String> = FxHashSet::default();
 
     for i in 0..num_events {
         let ev_id = ids_slice[i];
@@ -237,34 +244,75 @@ extern "C" fn fsevents_callback(
         let raw_s = unsafe { CStr::from_ptr(raw_c) }.to_string_lossy();
         let canon = canonicalize_event_path(&raw_s);
 
-        if fl & (mac::K_EVENT_FLAG_IDS_WRAPPED | mac::K_EVENT_FLAG_ROOT_CHANGED) != 0 {
-            batch.full_rescan_needed = true;
-            continue;
-        }
         if fl
-            & (mac::K_EVENT_FLAG_MUST_SCAN_SUB_DIRS
+            & (mac::K_EVENT_FLAG_IDS_WRAPPED
+                | mac::K_EVENT_FLAG_ROOT_CHANGED
                 | mac::K_EVENT_FLAG_USER_DROPPED
                 | mac::K_EVENT_FLAG_KERNEL_DROPPED)
             != 0
         {
-            batch.must_rescan_roots.push(canon);
+            batch.full_rescan_needed = true;
+            continue;
+        }
+        if fl & mac::K_EVENT_FLAG_MUST_SCAN_SUB_DIRS != 0 {
+            if canon == state.root_prefix {
+                batch.full_rescan_needed = true;
+            } else if seen_rescan.insert(canon.clone()) {
+                batch.must_rescan_roots.push(canon);
+            }
+            continue;
+        }
+
+        let is_dir = (fl & mac::K_EVENT_FLAG_ITEM_IS_DIR) != 0;
+        let is_file_or_link =
+            (fl & (mac::K_EVENT_FLAG_ITEM_IS_FILE | mac::K_EVENT_FLAG_ITEM_IS_SYMLINK)) != 0;
+        let is_renamed = (fl & mac::K_EVENT_FLAG_ITEM_RENAMED) != 0;
+
+        if !is_dir && is_file_or_link {
+            // Fast incremental single-file path (`lstat` + binary search — avoids full `getattrlistbulk`
+            // on 100k+ entry directories like browser caches or `/var/folders/.../T`!).
+            if (state.root_prefix == "/" || canon.starts_with(&state.root_prefix))
+                && seen_dirty_files.insert(canon.clone())
+            {
+                batch.dirty_files.push(canon.clone());
+            }
+            // For renamed files, also queue the parent dir so case-only APFS renames reconcile cleanly
+            // (huge dirs are adaptively debounced inside `LiveIndex` while `dirty_files` updates instantly).
+            if is_renamed {
+                if let Some(parent) = Path::new(&canon).parent().and_then(|p| p.to_str()) {
+                    let p_str = if parent.is_empty() { "/" } else { parent };
+                    if (state.root_prefix == "/" || p_str.starts_with(&state.root_prefix))
+                        && !seen_dirty_dirs.contains(p_str)
+                    {
+                        let owned = p_str.to_string();
+                        seen_dirty_dirs.insert(owned.clone());
+                        batch.dirty_dirs.push(owned);
+                    }
+                }
+            }
             continue;
         }
 
         if let Some(parent) = Path::new(&canon).parent().and_then(|p| p.to_str()) {
             let p_str = if parent.is_empty() { "/" } else { parent };
-            if state.root_prefix == "/" || p_str.starts_with(&state.root_prefix) {
-                batch.dirty_dirs.push(p_str.to_string());
+            if (state.root_prefix == "/" || p_str.starts_with(&state.root_prefix))
+                && !seen_dirty_dirs.contains(p_str)
+            {
+                let owned = p_str.to_string();
+                seen_dirty_dirs.insert(owned.clone());
+                batch.dirty_dirs.push(owned);
             }
         }
-        if (fl & mac::K_EVENT_FLAG_ITEM_IS_DIR) != 0 {
-            if state.root_prefix == "/" || canon.starts_with(&state.root_prefix) {
-                batch.dirty_dirs.push(canon);
-            }
+        if is_dir
+            && (state.root_prefix == "/" || canon.starts_with(&state.root_prefix))
+            && seen_dirty_dirs.insert(canon.clone())
+        {
+            batch.dirty_dirs.push(canon);
         }
     }
 
-    if !batch.dirty_dirs.is_empty()
+    if !batch.dirty_files.is_empty()
+        || !batch.dirty_dirs.is_empty()
         || !batch.must_rescan_roots.is_empty()
         || batch.full_rescan_needed
     {
@@ -341,9 +389,9 @@ impl FsEventWatcher {
                 copy_description: None,
             };
 
-            let mut flags = mac::K_CREATE_FLAG_FILE_EVENTS
-                | mac::K_CREATE_FLAG_NO_DEFER
-                | mac::K_CREATE_FLAG_WATCH_ROOT;
+            // Omit `K_CREATE_FLAG_NO_DEFER` so CoreServices actually coalesces bursts
+            // over `latency_secs` instead of firing immediately on the leading edge.
+            let mut flags = mac::K_CREATE_FLAG_FILE_EVENTS | mac::K_CREATE_FLAG_WATCH_ROOT;
             if ignore_self {
                 flags |= mac::K_CREATE_FLAG_IGNORE_SELF;
             }

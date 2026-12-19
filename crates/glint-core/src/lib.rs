@@ -10,7 +10,7 @@ pub mod walk;
 
 pub use engine::{HighlightSpan, ResultRow, SearchEngine, SearchHandle, SortDir, SortKey, SortSpec};
 pub use fsevents::{FsEventWatcher, canonicalize_event_path, current_event_id, volume_uuid_for_path};
-pub use overlay::{FsEventBatch, IndexView, LiveIndex, ReconcileReport};
+pub use overlay::{FsEventBatch, IndexView, LiveIndex, LiveMetrics, ReconcileReport};
 pub use parser::{QueryError, QueryOptions};
 pub use snapshot::{
     Snapshot, SnapshotBuildMeta, build_snapshot_bytes, try_build_snapshot_bytes,

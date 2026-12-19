@@ -343,6 +343,7 @@ fn gate2_all_overlay_p0_p1_regressions() {
     // 7. Honest watermark: `full_rescan_needed` MUST NOT advance `last_fsevent_id`!
     let before_wm = live.last_fsevent_id();
     live.apply_fsevent_batch(&FsEventBatch {
+        dirty_files: Vec::new(),
         dirty_dirs: Vec::new(),
         must_rescan_roots: Vec::new(),
         full_rescan_needed: true,
@@ -444,6 +445,7 @@ fn gate2_recheck_firmlink_case_dir_rename_and_recursive_retry() {
     fs::rename(root.join("photos"), root.join("Photos")).unwrap();
     // Deliver child spellings AND parent in a single batch (simulating real APFS FSEvents!)
     live.apply_fsevent_batch(&FsEventBatch {
+        dirty_files: Vec::new(),
         dirty_dirs: vec![
             root.join("photos").to_string_lossy().into_owned(),
             root.join("Photos").to_string_lossy().into_owned(),
@@ -473,6 +475,7 @@ fn gate2_recheck_firmlink_case_dir_rename_and_recursive_retry() {
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
 
     live.apply_fsevent_batch(&FsEventBatch {
+        dirty_files: Vec::new(),
         dirty_dirs: Vec::new(),
         must_rescan_roots: vec![locked.to_string_lossy().into_owned()],
         full_rescan_needed: false,
@@ -490,6 +493,7 @@ fn gate2_recheck_firmlink_case_dir_rename_and_recursive_retry() {
     fs::write(deep.join("created_while_locked.txt"), "recovered").unwrap();
 
     live.apply_fsevent_batch(&FsEventBatch {
+        dirty_files: Vec::new(),
         dirty_dirs: Vec::new(),
         must_rescan_roots: Vec::new(),
         full_rescan_needed: false,
@@ -510,6 +514,211 @@ fn gate2_recheck_firmlink_case_dir_rename_and_recursive_retry() {
         "recursive retry must descend into Deep and find created_while_locked.txt!"
     );
     live.close(h_rec);
+
+    let _ = fs::remove_dir_all(&base_tmp);
+}
+
+#[test]
+fn tcc_permission_denied_cache_backoff_permission_change_and_dedup() {
+    use std::os::unix::fs::PermissionsExt;
+    use glint_core::FsEventBatch;
+
+    let base_tmp = std::env::temp_dir().join(format!(
+        "glint_tcc_reg_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&base_tmp);
+    fs::create_dir_all(base_tmp.join("Protected/Inner")).unwrap();
+    fs::create_dir_all(base_tmp.join("Normal")).unwrap();
+    fs::write(base_tmp.join("Protected/Inner/secret.txt"), "data").unwrap();
+    fs::write(base_tmp.join("Normal/a.txt"), "hello").unwrap();
+
+    let root = fs::canonicalize(&base_tmp).unwrap();
+    let w0 = walk::scan_root(root.as_os_str().as_encoded_bytes(), 4).unwrap();
+    let snap = Arc::new(
+        Snapshot::from_bytes(glint_core::build_snapshot_bytes(&w0, SnapshotBuildMeta::default()))
+            .unwrap(),
+    );
+    let live = LiveIndex::new_for_root(snap, root.to_str().unwrap());
+
+    let protected = root.join("Protected");
+    let normal = root.join("Normal");
+
+    // 1. Lock `Protected` (`chmod 000` -> EACCES) and hammer it with 50 repeated FSEvent batches.
+    //    It must only attempt `open()` ONCE, caching all subsequent attempts with 0 repeated denials!
+    fs::set_permissions(&protected, fs::Permissions::from_mode(0o000)).unwrap();
+    let p_str = protected.to_string_lossy().into_owned();
+
+    for ev_id in 10..60u64 {
+        live.apply_fsevent_batch(&FsEventBatch {
+            dirty_files: Vec::new(),
+            dirty_dirs: vec![p_str.clone(), p_str.clone(), p_str.clone()],
+            must_rescan_roots: Vec::new(),
+            full_rescan_needed: false,
+            max_event_id: ev_id,
+        })
+        .unwrap();
+    }
+
+    let m_locked = live.metrics();
+    assert_eq!(
+        m_locked.permission_denials, 1,
+        "denied directory must NOT be re-opened on every batch (got {m_locked:?})"
+    );
+    assert_eq!(
+        m_locked.dirs_enumerated, 1,
+        "only the initial open attempt should enumerate (got {m_locked:?})"
+    );
+    assert!(
+        m_locked.denied_cache_hits >= 49,
+        "expected >= 49 suppressed retries, got {m_locked:?}"
+    );
+    assert_eq!(m_locked.denied_dirs_cached, 1);
+
+    // 2. Duplicate dirty_dirs in a single batch must coalesce to a single directory enumeration.
+    fs::write(normal.join("b.txt"), "world").unwrap();
+    let n_str = normal.to_string_lossy().into_owned();
+    let before_enum = live.metrics().dirs_enumerated;
+    live.apply_fsevent_batch(&FsEventBatch {
+        dirty_files: Vec::new(),
+        dirty_dirs: vec![n_str; 100],
+        must_rescan_roots: Vec::new(),
+        full_rescan_needed: false,
+        max_event_id: 70,
+    })
+    .unwrap();
+    assert_eq!(
+        live.metrics().dirs_enumerated - before_enum,
+        1,
+        "100 duplicate dirty_dirs in one batch must enumerate the directory exactly once"
+    );
+    let h_b = live.search("b.txt", QueryOptions::default(), SortSpec::default()).unwrap();
+    assert_eq!(live.count(h_b), 1);
+    live.close(h_b);
+
+    // 3. Permission change (`chmod 000 -> 755`): `lstat` fingerprint change must immediately
+    //    invalidate the denied cache and index newly created files!
+    fs::set_permissions(&protected, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(protected.join("unlocked.txt"), "now visible").unwrap();
+    live.apply_fsevent_batch(&FsEventBatch {
+        dirty_files: Vec::new(),
+        dirty_dirs: Vec::new(),
+        must_rescan_roots: Vec::new(),
+        full_rescan_needed: false,
+        max_event_id: 80,
+    })
+    .unwrap();
+
+    let h_un = live
+        .search("unlocked.txt", QueryOptions::default(), SortSpec::default())
+        .unwrap();
+    assert_eq!(
+        live.count(h_un),
+        1,
+        "chmod 000 -> 755 must immediately invalidate denied cache and index unlocked.txt"
+    );
+    live.close(h_un);
+    assert_eq!(live.metrics().denied_dirs_cached, 0);
+    assert_eq!(live.last_fsevent_id(), 80);
+
+    let _ = fs::remove_dir_all(&base_tmp);
+}
+
+#[test]
+fn high_churn_coalescing_and_ignore_self_events() {
+    let base_tmp = std::env::temp_dir().join(format!(
+        "glint_churn_self_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&base_tmp);
+    fs::create_dir_all(base_tmp.join("Churn")).unwrap();
+    let root = fs::canonicalize(&base_tmp).unwrap();
+
+    // 1. Self-generated events with `ignore_self = true`: writing files from this process
+    //    must NOT generate an FSEvent loop back into the watcher!
+    let self_watcher = FsEventWatcher::start(&root, None, 0.05, true).expect("start ignore_self watcher");
+    for i in 0..25 {
+        fs::write(root.join(format!("Churn/self_{i}.tmp")), format!("{i}")).unwrap();
+    }
+    let mut self_batches = 0usize;
+    let deadline = Instant::now() + Duration::from_millis(350);
+    while Instant::now() < deadline {
+        if self_watcher
+            .receiver()
+            .recv_timeout(Duration::from_millis(50))
+            .is_ok()
+        {
+            self_batches += 1;
+        }
+    }
+    drop(self_watcher);
+    assert_eq!(
+        self_batches, 0,
+        "ignore_self=true watcher must suppress self-generated file writes (got {self_batches} batches)"
+    );
+
+    // 2. High-churn burst (200 rapid file writes/updates/deletes) with `ignore_self = false`
+    //    must coalesce cleanly into far fewer directory enumerations than individual mutations
+    //    while converging to 100% disk accuracy.
+    let w0 = walk::scan_root(root.as_os_str().as_encoded_bytes(), 4).unwrap();
+    let snap = Arc::new(
+        Snapshot::from_bytes(glint_core::build_snapshot_bytes(&w0, SnapshotBuildMeta::default()))
+            .unwrap(),
+    );
+    let live = LiveIndex::new_for_root(snap, root.to_str().unwrap());
+    let start_ev = current_event_id();
+    let watcher = FsEventWatcher::start(&root, Some(start_ev), 0.15, false).expect("start watcher");
+
+    for i in 0..100 {
+        let p = root.join(format!("Churn/burst_{i:03}.txt"));
+        fs::write(&p, format!("v1-{i}")).unwrap();
+        fs::write(&p, format!("v2-{i}")).unwrap();
+        if i % 2 == 0 {
+            fs::remove_file(&p).unwrap();
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if let Ok(mut batch) = watcher.receiver().recv_timeout(Duration::from_millis(120)) {
+            while let Ok(more) = watcher.receiver().try_recv() {
+                batch.dirty_files.extend(more.dirty_files);
+                batch.dirty_dirs.extend(more.dirty_dirs);
+                batch.must_rescan_roots.extend(more.must_rescan_roots);
+                batch.full_rescan_needed |= more.full_rescan_needed;
+                batch.max_event_id = batch.max_event_id.max(more.max_event_id);
+            }
+            live.apply_fsevent_batch(&batch).unwrap();
+            let h = live
+                .search("burst_099.txt", QueryOptions::default(), SortSpec::default())
+                .unwrap();
+            let found = live.count(h) == 1;
+            live.close(h);
+            if found {
+                break;
+            }
+        }
+    }
+    drop(watcher);
+
+    let m = live.metrics();
+    assert!(
+        m.dirs_enumerated <= 10,
+        "250 rapid file mutations in one dir should coalesce to <= 10 enumerations, got {m:?}"
+    );
+    let h_all = live.search("", QueryOptions::default(), SortSpec::default()).unwrap();
+    let mut live_all = live.all_paths(h_all);
+    live_all.sort();
+    live.close(h_all);
+    assert_eq!(live_all, fresh_disk_paths(&root), "index diverged after high-churn burst");
 
     let _ = fs::remove_dir_all(&base_tmp);
 }
