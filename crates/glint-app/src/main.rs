@@ -7,6 +7,7 @@ extern crate gpui_kit as gpui;
 
 mod history;
 mod macos;
+mod preview;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,6 +24,8 @@ use glint_core::{
 use gpui_kit::assets::Assets;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::table::{
     Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
 };
@@ -34,6 +37,7 @@ use gpui_kit::*;
 
 use crate::history::{HistoryEntry, SearchHistory, format_relative_time};
 use crate::macos::MacEvent;
+use crate::preview::{CodeLang, PreviewContent, PreviewData, TokenKind, load_preview, tokenize_code_line};
 
 actions!(
     glint,
@@ -42,6 +46,7 @@ actions!(
         FocusSearch,
         ToggleFocus,
         ToggleHistory,
+        TogglePreview,
         HistoryPrev,
         HistoryNext,
         OpenSelected,
@@ -404,6 +409,10 @@ struct GlintApp {
     history_selected: usize,
     last_input_change: Option<Instant>,
     last_recorded_sig: Option<(String, bool, bool, ScopeFilter)>,
+    preview_open: bool,
+    preview_gen: u64,
+    preview_loading_path: Option<String>,
+    preview_data: Option<PreviewData>,
     mac_events: Arc<Mutex<Receiver<MacEvent>>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -473,6 +482,7 @@ impl GlintApp {
                     this.history_open = false;
                     this.selected_row = Some(*ix);
                     this.selected_path = table.update(cx, |t, _| t.delegate_mut().full_path_at(*ix));
+                    this.refresh_preview(cx);
                     cx.notify();
                 }
                 TableEvent::DoubleClickedRow(ix) => {
@@ -516,6 +526,9 @@ impl GlintApp {
                                 app.history_selected = 0;
                                 app.input_state.update(cx, |s, cx| s.focus(window, cx));
                                 cx.notify();
+                            }
+                            MacEvent::TogglePreview => {
+                                app.toggle_preview(cx);
                             }
                             MacEvent::Reindex => {
                                 app.trigger_reindex();
@@ -581,11 +594,63 @@ impl GlintApp {
             history_selected: 0,
             last_input_change: None,
             last_recorded_sig: None,
+            preview_open: false,
+            preview_gen: 0,
+            preview_loading_path: None,
+            preview_data: None,
             mac_events,
             _subscriptions: subscriptions,
         };
         app.run_search(cx);
         app
+    }
+
+    fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview_open = !self.preview_open;
+        if self.preview_open {
+            self.refresh_preview(cx);
+        }
+        cx.notify();
+    }
+
+    fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        if !self.preview_open {
+            return;
+        }
+        let Some(path) = self.selected_path.clone() else {
+            self.preview_gen = self.preview_gen.wrapping_add(1);
+            self.preview_loading_path = None;
+            self.preview_data = None;
+            return;
+        };
+        if self.preview_data.as_ref().map(|d| d.path.as_str()) == Some(path.as_str())
+            && self.preview_loading_path.is_none()
+        {
+            return;
+        }
+        if self.preview_loading_path.as_deref() == Some(path.as_str()) {
+            return;
+        }
+
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        let generation = self.preview_gen;
+        self.preview_loading_path = Some(path.clone());
+        let bg_path = path.clone();
+
+        cx.spawn(async move |this, cx| {
+            let data = cx
+                .background_executor()
+                .spawn(async move { load_preview(&bg_path) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.preview_gen == generation {
+                    app.preview_loading_path = None;
+                    app.preview_data = Some(data);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn record_current_query(&mut self, explicit: bool) {
@@ -723,6 +788,7 @@ impl GlintApp {
                     self.selected_row = None;
                     self.selected_path = None;
                 }
+                self.refresh_preview(cx);
             }
             Err(e) => {
                 if e.message != "search cancelled" {
@@ -773,6 +839,494 @@ impl GlintApp {
             run_full_reindex(&backend);
         });
     }
+
+    fn render_preview_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let bg = theme.background;
+        let card_bg = theme.secondary;
+        let border = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let primary = theme.primary;
+        let is_dark = theme.mode.is_dark();
+
+        let Some(ref data) = self.preview_data else {
+            let msg = if self.preview_loading_path.is_some() {
+                "Loading preview…"
+            } else {
+                "Select a file or folder to preview."
+            };
+            return v_flex()
+                .size_full()
+                .bg(bg)
+                .border_l_1()
+                .border_color(border)
+                .items_center()
+                .justify_center()
+                .p_4()
+                .child(div().text_sm().text_color(muted).child(msg))
+                .into_any_element();
+        };
+
+        let is_stale_loading = self.preview_loading_path.is_some();
+        let header_icon = if data.is_dir {
+            IconName::Folder
+        } else {
+            IconName::File
+        };
+
+        // Main preview body (image / code / folder / dataless / binary)
+        let body: AnyElement = match &data.content {
+            PreviewContent::Image {
+                path,
+                dimensions,
+                is_quicklook_thumb,
+            } => {
+                let caption = match (dimensions, *is_quicklook_thumb) {
+                    (Some((w, h)), false) => format!("{w} × {h} px"),
+                    (Some((w, h)), true) => format!("Quick Look preview · {w} × {h} px"),
+                    (None, true) => "Quick Look preview".to_string(),
+                    (None, false) => "Image preview".to_string(),
+                };
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(300.))
+                            .p_2()
+                            .rounded_md()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .overflow_hidden()
+                            .child(
+                                img(path.clone())
+                                    .max_w_full()
+                                    .max_h(px(284.))
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .text_center()
+                            .child(caption),
+                    )
+                    .into_any_element()
+            }
+            PreviewContent::Text {
+                lines,
+                lang,
+                truncated,
+            } => {
+                let mut code_box = v_flex()
+                    .w_full()
+                    .p_2()
+                    .rounded_md()
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(border)
+                    .font_family("Menlo")
+                    .text_xs();
+
+                if lines.is_empty() {
+                    code_box = code_box.child(
+                        div()
+                            .py_3()
+                            .text_color(muted)
+                            .child("(empty file)"),
+                    );
+                } else {
+                    for (idx, line) in lines.iter().enumerate() {
+                        let styled = build_syntax_highlighted_line(line, *lang, is_dark);
+                        code_box = code_box.child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_start()
+                                .child(
+                                    div()
+                                        .w(px(28.))
+                                        .flex_shrink_0()
+                                        .text_right()
+                                        .text_color(muted.opacity(0.65))
+                                        .child(format!("{}", idx + 1)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_color(fg)
+                                        .child(styled),
+                                ),
+                        );
+                    }
+                }
+
+                let mut wrapper = v_flex().w_full().gap_1p5();
+                wrapper = wrapper.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("{} · {} lines", lang.label(), lines.len()))
+                        .when(*truncated, |el| el.child("Truncated at 64 KB / 240 lines")),
+                );
+                wrapper.child(code_box).into_any_element()
+            }
+            PreviewContent::Directory {
+                total_items,
+                capped,
+                entries,
+            } => {
+                let count_label = if *capped {
+                    format!("{total_items}+ items (showing first {})", entries.len())
+                } else if entries.len() < *total_items {
+                    format!("{total_items} items (showing first {})", entries.len())
+                } else {
+                    format!("{total_items} items")
+                };
+                let mut list = v_flex()
+                    .w_full()
+                    .rounded_md()
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(border)
+                    .py_1();
+                if entries.is_empty() {
+                    list = list.child(
+                        div()
+                            .px_3()
+                            .py_3()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Empty folder"),
+                    );
+                } else {
+                    for child in entries {
+                        let icon = if child.is_dir {
+                            IconName::Folder
+                        } else {
+                            IconName::File
+                        };
+                        let sz = if child.is_dir {
+                            "—".to_string()
+                        } else {
+                            format_size(child.size)
+                        };
+                        list = list.child(
+                            h_flex()
+                                .w_full()
+                                .px_2p5()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Icon::new(icon)
+                                        .xsmall()
+                                        .text_color(if child.is_dir { primary } else { muted }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .text_color(fg)
+                                        .child(child.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .flex_shrink_0()
+                                        .child(sz),
+                                ),
+                        );
+                    }
+                }
+                v_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .child(div().text_xs().text_color(muted).child(count_label))
+                    .child(list)
+                    .into_any_element()
+            }
+            PreviewContent::Dataless => v_flex()
+                .w_full()
+                .p_4()
+                .gap_1()
+                .rounded_md()
+                .bg(card_bg)
+                .border_1()
+                .border_color(border)
+                .items_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child("iCloud Placeholder (Not Downloaded)"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .text_center()
+                        .child("Skipped reading content to avoid triggering an automatic iCloud download."),
+                )
+                .into_any_element(),
+            PreviewContent::Binary { kind } => v_flex()
+                .w_full()
+                .p_4()
+                .gap_1()
+                .rounded_md()
+                .bg(card_bg)
+                .border_1()
+                .border_color(border)
+                .items_center()
+                .child(Icon::new(IconName::File).text_color(muted))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(kind.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Press ⌘Y for macOS Quick Look or ⏎ to open"),
+                )
+                .into_any_element(),
+            PreviewContent::Error(err) => div()
+                .w_full()
+                .p_3()
+                .rounded_md()
+                .bg(card_bg)
+                .border_1()
+                .border_color(border)
+                .text_xs()
+                .text_color(muted)
+                .child(err.clone())
+                .into_any_element(),
+        };
+
+        let size_display = if data.is_dir {
+            "—".to_string()
+        } else {
+            format!("{} ({} B)", format_size(data.size), format_number(data.size as usize))
+        };
+
+        let meta_row = |label: &'static str, value: String| {
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_start()
+                .text_xs()
+                .child(
+                    div()
+                        .w(px(76.))
+                        .flex_shrink_0()
+                        .text_color(muted)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_color(fg)
+                        .child(value),
+                )
+        };
+
+        v_flex()
+            .id("preview-pane")
+            .size_full()
+            .bg(bg)
+            .border_l_1()
+            .border_color(border)
+            // Preview Header
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .bg(card_bg)
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        Icon::new(header_icon)
+                            .small()
+                            .text_color(if data.is_dir { primary } else { muted }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child(data.filename.clone()),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(bg)
+                            .border_1()
+                            .border_color(border)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(muted)
+                            .child(if is_stale_loading {
+                                "…".to_string()
+                            } else {
+                                data.badge.clone()
+                            }),
+                    )
+                    .child(
+                        Button::new("btn-close-preview")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.preview_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            // Scrollable Preview Body + Metadata
+            .child(
+                div()
+                    .id("preview-scroll")
+                    .flex_1()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p_3()
+                            .gap_3()
+                            .child(body)
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .pt_2()
+                                    .gap_1p5()
+                                    .border_t_1()
+                                    .border_color(border)
+                                    .child(meta_row("Size", size_display))
+                                    .child(meta_row("Modified", format_timestamp(data.mtime)))
+                                    .child(meta_row("Created", format_timestamp(data.ctime)))
+                                    .child(meta_row("Permissions", data.mode_str.clone()))
+                                    .child(meta_row("Location", data.dir_path.clone()))
+                                    .when(data.symlink_target.is_some(), |el| {
+                                        el.child(meta_row(
+                                            "Target",
+                                            data.symlink_target.clone().unwrap_or_default(),
+                                        ))
+                                    }),
+                            ),
+                    ),
+            )
+            // Quick Action Footer
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .gap_1p5()
+                    .items_center()
+                    .bg(card_bg)
+                    .border_t_1()
+                    .border_color(border)
+                    .child(
+                        Button::new("prev-open")
+                            .xsmall()
+                            .primary()
+                            .label("Open")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_selected(cx))),
+                    )
+                    .child(
+                        Button::new("prev-finder")
+                            .xsmall()
+                            .outline()
+                            .label("Finder")
+                            .on_click(cx.listener(|this, _, _, cx| this.reveal_selected(cx))),
+                    )
+                    .child(
+                        Button::new("prev-ql")
+                            .xsmall()
+                            .outline()
+                            .label("Quick Look")
+                            .on_click(cx.listener(|this, _, _, cx| this.quick_look_selected(cx))),
+                    )
+                    .child(
+                        Button::new("prev-copy")
+                            .xsmall()
+                            .ghost()
+                            .label("Copy Path")
+                            .on_click(cx.listener(|this, _, _, cx| this.copy_selected_path(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+fn build_syntax_highlighted_line(line: &str, lang: CodeLang, is_dark: bool) -> StyledText {
+    let tokens = tokenize_code_line(line, lang);
+    if tokens.is_empty() {
+        return StyledText::new(line.to_string());
+    }
+    let ranges: Vec<(std::ops::Range<usize>, HighlightStyle)> = tokens
+        .into_iter()
+        .map(|(range, kind)| {
+            let color = match (kind, is_dark) {
+                (TokenKind::Keyword, true) => hsla(0.83, 0.72, 0.74, 1.0),
+                (TokenKind::Keyword, false) => hsla(0.83, 0.72, 0.40, 1.0),
+                (TokenKind::String, true) => hsla(0.32, 0.60, 0.68, 1.0),
+                (TokenKind::String, false) => hsla(0.35, 0.65, 0.32, 1.0),
+                (TokenKind::Comment, true) => hsla(0.0, 0.0, 0.55, 1.0),
+                (TokenKind::Comment, false) => hsla(0.0, 0.0, 0.46, 1.0),
+                (TokenKind::Number, true) => hsla(0.09, 0.80, 0.70, 1.0),
+                (TokenKind::Number, false) => hsla(0.08, 0.80, 0.40, 1.0),
+                (TokenKind::Key, true) => hsla(0.56, 0.78, 0.72, 1.0),
+                (TokenKind::Key, false) => hsla(0.58, 0.75, 0.36, 1.0),
+                (TokenKind::Attr, true) => hsla(0.14, 0.75, 0.68, 1.0),
+                (TokenKind::Attr, false) => hsla(0.10, 0.75, 0.38, 1.0),
+            };
+            let style = HighlightStyle {
+                color: Some(color),
+                font_weight: if matches!(kind, TokenKind::Keyword) {
+                    Some(FontWeight::MEDIUM)
+                } else {
+                    None
+                },
+                ..Default::default()
+            };
+            (range, style)
+        })
+        .collect();
+    StyledText::new(line.to_string()).with_highlights(ranges)
 }
 
 impl Focusable for GlintApp {
@@ -858,6 +1412,9 @@ impl Render for GlintApp {
                 this.history_selected = 0;
                 this.input_state.update(cx, |s, cx| s.focus(window, cx));
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &TogglePreview, _, cx| {
+                this.toggle_preview(cx);
             }))
             .on_action(cx.listener(|this, _: &HistoryPrev, window, cx| {
                 this.step_history(-1, window, cx);
@@ -988,6 +1545,25 @@ impl Render for GlintApp {
                             btn.outline()
                         }
                     })
+                    // Preview Pane toggle (⌘P / ⌥P)
+                    .child({
+                        let btn = Button::new("btn-preview")
+                            .small()
+                            .icon(if self.preview_open {
+                                IconName::PanelRightOpen
+                            } else {
+                                IconName::PanelRight
+                            })
+                            .label("Preview")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_preview(cx);
+                            }));
+                        if self.preview_open {
+                            btn.primary()
+                        } else {
+                            btn.outline()
+                        }
+                    })
                     // Re-index button
                     .child(
                         Button::new("btn-reindex")
@@ -1014,19 +1590,45 @@ impl Render for GlintApp {
                             }),
                     ),
             )
-            // --- Virtualized 120 FPS Results Table + Floating Search History Popover ---
+            // --- Virtualized 120 FPS Results Table + Optional Resizable Preview Pane + Floating Search History ---
             .child(
                 div()
                     .relative()
                     .flex_1()
                     .w_full()
                     .overflow_hidden()
-                    .child(
-                        DataTable::new(&self.table_state)
-                            .stripe(true)
-                            .bordered(true)
-                            .small(),
-                    )
+                    .child(if self.preview_open {
+                        let preview_el = self.render_preview_pane(cx);
+                        h_resizable("main-split")
+                            .child(
+                                resizable_panel().child(
+                                    div().size_full().overflow_hidden().child(
+                                        DataTable::new(&self.table_state)
+                                            .stripe(true)
+                                            .bordered(true)
+                                            .small(),
+                                    ),
+                                ),
+                            )
+                            .child(
+                                resizable_panel()
+                                    .size(px(390.))
+                                    .size_range(px(270.)..px(700.))
+                                    .child(preview_el),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .size_full()
+                            .overflow_hidden()
+                            .child(
+                                DataTable::new(&self.table_state)
+                                    .stripe(true)
+                                    .bordered(true)
+                                    .small(),
+                            )
+                            .into_any_element()
+                    })
                     .when(self.history_open, |parent| {
                         let header_title = if is_filtered_history {
                             format!("Matching History ({})", history_items.len())
@@ -1584,6 +2186,7 @@ fn main() {
                 name: "Glint".into(),
                 items: vec![
                     MenuItem::action("Search History…", ToggleHistory),
+                    MenuItem::action("Toggle Preview Pane", TogglePreview),
                     MenuItem::separator(),
                     MenuItem::action("Quit Glint", Quit),
                 ],
@@ -1595,6 +2198,8 @@ fn main() {
                 KeyBinding::new("cmd-f", FocusSearch, Some("GlintApp")),
                 KeyBinding::new("tab", ToggleFocus, Some("GlintApp")),
                 KeyBinding::new("cmd-shift-h", ToggleHistory, Some("GlintApp")),
+                KeyBinding::new("cmd-p", TogglePreview, Some("GlintApp")),
+                KeyBinding::new("alt-p", TogglePreview, Some("GlintApp")),
                 KeyBinding::new("alt-up", HistoryPrev, Some("GlintApp")),
                 KeyBinding::new("ctrl-p", HistoryPrev, Some("GlintApp")),
                 KeyBinding::new("alt-down", HistoryNext, Some("GlintApp")),

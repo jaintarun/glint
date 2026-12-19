@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 pub enum MacEvent {
     FocusSearch,
     ShowHistory,
+    TogglePreview,
     Reindex,
     Quit,
 }
@@ -149,6 +150,12 @@ mod imp {
                 emit(MacEvent::ShowHistory);
             }
 
+            #[unsafe(method(onTogglePreview:))]
+            fn on_toggle_preview(&self, _sender: Option<&AnyObject>) {
+                show_and_focus_app();
+                emit(MacEvent::TogglePreview);
+            }
+
             #[unsafe(method(onReindex:))]
             fn on_reindex(&self, _sender: Option<&AnyObject>) {
                 emit(MacEvent::Reindex);
@@ -250,6 +257,15 @@ mod imp {
             );
             item_history.setTarget(Some(&target));
             menu.addItem(&item_history);
+
+            let item_preview = NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str("Toggle Preview Pane"),
+                Some(sel!(onTogglePreview:)),
+                &NSString::from_str(""),
+            );
+            item_preview.setTarget(Some(&target));
+            menu.addItem(&item_preview);
 
             let item_reindex = NSMenuItem::initWithTitle_action_keyEquivalent(
                 mtm.alloc(),

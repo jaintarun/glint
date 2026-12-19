@@ -8,7 +8,7 @@ A lightning-fast, low-memory, Everything-Search-compatible macOS file search eng
 - **Zero-copy `GLT1` v2 `mmap` snapshot:** 16 KiB-aligned columnar format (~53 B/entry on real macOS corpora) opening in **~2 ms** with full deep structural validation and private `0600` atomic publication.
 - **64-plane bit-sliced SIMD filter + Leaf-Bitmap & Direct CSR executor:** sub-millisecond to single-digit-millisecond search and Parallel Top-K sorting across **13M–30M+ files**, with `< 0.2 ms` viewport paging and Unicode-accurate UTF-16 highlight spans.
 - **Live macOS `FSEvents` + Delta Overlay:** native `CoreServices` `FSEventStream` with volume UUID verification, firmlink-safe `getattrlistbulk(2)` single-directory reconciliation, two-way merged total-order paging, and atomic background compaction.
-- **Native Rust GPU Desktop UI (`glint-app`):** built on [`gpui-kit`](https://github.com/longbridge/gpui-kit) (120 FPS GPU-accelerated UI, virtualized data table over millions of rows, instant type-ahead highlights, persistent **Search History** with live filtering, **global `⌥Space` hotkey**, **macOS Menu Bar** app, Quick Look, Finder reveal, column sorting, and light/dark themes) in a single native executable.
+- **Native Rust GPU Desktop UI (`glint-app`):** built on [`gpui-kit`](https://github.com/longbridge/gpui-kit) (120 FPS GPU-accelerated UI, virtualized data table over millions of rows, instant type-ahead highlights, persistent **Search History** with live filtering, resizable **Built-in Preview Pane** for images, syntax-highlighted code, Quick Look PDFs/videos/docs, and folders, **global `⌥Space` hotkey**, **macOS Menu Bar** app, Quick Look, Finder reveal, column sorting, and light/dark themes) in a single native executable.
 
 ## Workspace Layout
 
@@ -57,6 +57,7 @@ cargo build --release -p glint-cli
 | `⌥Space` *(global)* | Summon or hide Glint from any macOS app (override via `GLINT_HOTKEY=cmd+shift+space` or `ctrl+space`) |
 | `⌘F` | Focus search bar |
 | `⌘⇧H` | Toggle Search History dropdown |
+| `⌘P` / `⌥P` | Toggle resizable built-in Preview Pane |
 | `⌥↑` / `⌥↓` *(or `⌃P` / `⌃N`)* | Open & navigate Search History (`⏎` to apply) |
 | `Tab` | Switch focus between search bar and results table |
 | `⏎` / `⌘O` / Double-click | Open selected file or folder |
