@@ -616,7 +616,8 @@ impl Render for GlintApp {
         };
 
         let hits_label = if let Some(ref err) = self.last_error {
-            format!("Query error: {err}")
+            let one_line = err.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("Query error: {one_line}")
         } else {
             format!(
                 "{} results · {:.2} ms",
