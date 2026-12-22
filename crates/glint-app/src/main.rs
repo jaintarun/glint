@@ -1871,7 +1871,7 @@ impl GlintApp {
                                                                 );
                                                             }))
                                                     })
-                                                    .child("Reset to Default (⌥Space)"),
+                                                    .child("Reset to Default (⌃⌥⌘Space)"),
                                             )
                                             .child(
                                                 div()
@@ -1921,6 +1921,45 @@ impl GlintApp {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(fg)
                                             .child("LAUNCHER BEHAVIOR"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.))
+                                            .child(
+                                                v_flex()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.))
+                                                            .line_height(px(18.))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(fg)
+                                                            .child("Escape hides Glint"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .line_height(px(15.))
+                                                            .text_color(muted)
+                                                            .child("Pressing Esc immediately hides the Glint window."),
+                                                    ),
+                                            )
+                                            .child(
+                                                make_switch(
+                                                    "toggle-escape-hides",
+                                                    "Escape hides Glint",
+                                                    self.settings.escape_hides_window,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.settings.escape_hides_window =
+                                                        !this.settings.escape_hides_window;
+                                                    this.settings.save_default();
+                                                    cx.notify();
+                                                })),
+                                            ),
                                     )
                                     .child(
                                         h_flex()
@@ -3264,6 +3303,8 @@ impl Render for GlintApp {
                     this.history_open = false;
                     this.input_state.update(cx, |s, cx| s.focus(window, cx));
                     cx.notify();
+                } else if this.settings.escape_hides_window {
+                    macos::hide_to_menubar();
                 } else if !this.last_query.is_empty() {
                     this.last_query.clear();
                     this.last_input_change = None;
@@ -3271,8 +3312,6 @@ impl Render for GlintApp {
                         .update(cx, |s, cx| s.set_value("", window, cx));
                     this.run_search(cx);
                     this.input_state.update(cx, |s, cx| s.focus(window, cx));
-                } else {
-                    macos::hide_to_menubar();
                 }
             }))
             // --- Top Search & Filter Toolbar (52px, 14px inset, 6px gaps) ---

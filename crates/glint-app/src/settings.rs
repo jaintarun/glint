@@ -30,10 +30,10 @@ pub struct HotkeySpec {
 }
 
 impl HotkeySpec {
-    /// Default global shortcut: `⌥Space` (never collides with macOS Spotlight `⌘Space`).
+    /// Default global shortcut: `⌃⌥⌘Space` (Control + Option + Command + Spacebar).
     pub const DEFAULT: Self = Self {
         key_code: VK_SPACE,
-        modifiers: MOD_OPTION,
+        modifiers: MOD_CONTROL | MOD_OPTION | MOD_CMD,
     };
 
     pub const fn new(key_code: u32, modifiers: u32) -> Self {
@@ -70,7 +70,10 @@ impl HotkeySpec {
     /// Parse legacy `GLINT_HOTKEY` environment overrides (used only when no saved setting exists).
     pub fn from_env_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "opt+space" | "option+space" | "alt+space" => Some(Self::DEFAULT),
+            "ctrl+opt+cmd+space" | "ctrl+cmd+opt+space" | "control+command+option+space" => {
+                Some(Self::DEFAULT)
+            }
+            "opt+space" | "option+space" | "alt+space" => Some(Self::new(VK_SPACE, MOD_OPTION)),
             "cmd+shift+space" | "command+shift+space" => {
                 Some(Self::new(VK_SPACE, MOD_CMD | MOD_SHIFT))
             }
@@ -142,10 +145,13 @@ impl HotkeySpec {
 
 /// Curated one-click global shortcut presets shown in Glint's Shortcut Settings modal.
 pub const PRESET_HOTKEYS: &[(&str, HotkeySpec)] = &[
+    (
+        "⌃⌥⌘Space",
+        HotkeySpec::new(VK_SPACE, MOD_CONTROL | MOD_OPTION | MOD_CMD),
+    ),
     ("⌥Space", HotkeySpec::new(VK_SPACE, MOD_OPTION)),
     ("⌃Space", HotkeySpec::new(VK_SPACE, MOD_CONTROL)),
     ("⌘⇧Space", HotkeySpec::new(VK_SPACE, MOD_CMD | MOD_SHIFT)),
-    ("⌥⌘Space", HotkeySpec::new(VK_SPACE, MOD_OPTION | MOD_CMD)),
     ("⌘⇧F", HotkeySpec::new(VK_F, MOD_CMD | MOD_SHIFT)),
 ];
 
@@ -167,6 +173,9 @@ pub struct AppSettings {
     /// Active system-wide hotkey (`None` = disabled).
     #[serde(default = "default_hotkey")]
     pub global_hotkey: Option<HotkeySpec>,
+    /// Pressing Escape immediately hides the Glint window (enabled by default).
+    #[serde(default = "default_true")]
+    pub escape_hides_window: bool,
     /// Automatically hide Glint completely when clicking outside / switching apps.
     #[serde(default = "default_true")]
     pub hide_on_blur: bool,
@@ -179,6 +188,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             global_hotkey: default_hotkey(),
+            escape_hides_window: true,
             hide_on_blur: true,
             hide_on_open: true,
         }
@@ -420,9 +430,9 @@ mod tests {
 
     #[test]
     fn hotkey_mapping_validation_and_persistence() {
-        // Default label & keycaps
-        assert_eq!(HotkeySpec::DEFAULT.display_label(), "⌥Space");
-        assert_eq!(HotkeySpec::DEFAULT.keycaps(), vec!["⌥", "Space"]);
+        // Default label & keycaps (Control + Option + Command + Space)
+        assert_eq!(HotkeySpec::DEFAULT.display_label(), "⌃⌥⌘Space");
+        assert_eq!(HotkeySpec::DEFAULT.keycaps(), vec!["⌃", "⌥", "⌘", "Space"]);
         assert!(HotkeySpec::DEFAULT.validate().is_ok());
 
         // GPUI keystroke conversion (Cmd+Shift+F)
@@ -451,6 +461,7 @@ mod tests {
         let _ = fs::remove_file(&path);
         let saved = AppSettings {
             global_hotkey: Some(HotkeySpec::new(VK_F, MOD_CMD | MOD_SHIFT)),
+            escape_hides_window: true,
             hide_on_blur: true,
             hide_on_open: false,
         };

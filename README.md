@@ -41,7 +41,7 @@ MallocScribble=1 cargo test --release -p glint-core -p glint-cli
 # Launch the native GPUI desktop app
 cargo run --release -p glint-app
 
-# Or package and install /Applications/Glint.app (menu bar app with ⌥Space global hotkey)
+# Or package and install /Applications/Glint.app (menu bar app with ⌃⌥⌘Space global hotkey)
 ./scripts/bundle-macos.sh --install
 
 # Or use the CLI directly
@@ -54,8 +54,8 @@ cargo build --release -p glint-cli
 
 | Shortcut | Action |
 |---|---|
-| `⌥Space` *(global, customizable)* | Summon or dismiss Glint from any macOS app or Space (rebind live via `⌘,` or toolbar shortcut badge) |
-| `⌘,` | Open Global Shortcut & Launcher Settings (interactive shortcut recorder, presets, auto-hide toggles) |
+| `⌃⌥⌘Space` *(global, customizable)* | Summon or dismiss Glint from any macOS app or Space (rebind live via `⌘,` or toolbar shortcut badge) |
+| `⌘,` | Open Global Shortcut & Launcher Settings (interactive shortcut recorder, presets, auto-hide & Esc toggles) |
 | `⌘W` | Hide Glint completely (keeps live index running in menu bar) |
 | `⌘F` | Focus search bar |
 | `⌘⇧H` | Toggle Search History dropdown |
@@ -68,7 +68,7 @@ cargo build --release -p glint-cli
 | `⌘R` | Reveal selected item in Finder |
 | `⌘⇧C` | Copy full path to clipboard |
 | `⌘Y` | Quick Look preview |
-| `Esc` | Close history → clear query → hide Glint to menu bar |
+| `Esc` | Close modal/history, or immediately hide Glint (configurable in `⌘,` Settings) |
 | `⌘Q` | Quit Glint |
 
 ## Permissions (macOS)
