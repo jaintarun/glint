@@ -1183,16 +1183,20 @@ impl BuiltColumns {
 }
 
 fn build_columns(walk: &WalkResult, meta: SnapshotBuildMeta) -> io::Result<BuiltColumns> {
-    // 1. Collect all unique raw names (plus empty root name "")
-    let mut raw_to_temp: FxHashMap<Vec<u8>, u32> = FxHashMap::default();
-    let mut temp_raws: Vec<Vec<u8>> = Vec::new();
-    let mut temp_foldeds: Vec<Vec<u8>> = Vec::new();
+    // 1. Collect all unique raw names (plus empty root name ""), borrowing `&[u8]` directly from
+    // `walk.listings` and packing temporary folded bytes into ONE contiguous arena.
+    // This eliminates ~15–20M tiny `Vec<u8>` heap allocations on 10M+ file volumes, slashing
+    // peak footprint and preventing `DefaultMallocZone` fragmentation!
+    let mut raw_to_temp: FxHashMap<&[u8], u32> = FxHashMap::default();
+    let mut temp_raws: Vec<&[u8]> = Vec::new();
+    let mut temp_folded_buf: Vec<u8> = Vec::new();
+    let mut temp_folded_offs: Vec<u32> = Vec::new();
     let mut fold_buf = Vec::with_capacity(256);
 
     // Reserve temp ID 0 for root ""
-    raw_to_temp.insert(Vec::new(), 0);
-    temp_raws.push(Vec::new());
-    temp_foldeds.push(Vec::new());
+    raw_to_temp.insert(&[], 0);
+    temp_raws.push(&[]);
+    temp_folded_offs.push(0);
 
     let mut total_entries = 0usize;
     for l in &walk.listings {
@@ -1202,25 +1206,34 @@ fn build_columns(walk: &WalkResult, meta: SnapshotBuildMeta) -> io::Result<Built
             if !raw_to_temp.contains_key(raw) {
                 let id = u32::try_from(temp_raws.len())
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "unique names exceed u32"))?;
-                let raw_vec = raw.to_vec();
                 fold_into(raw, &mut fold_buf);
-                raw_to_temp.insert(raw_vec.clone(), id);
-                temp_raws.push(raw_vec);
-                temp_foldeds.push(fold_buf.clone());
+                raw_to_temp.insert(raw, id);
+                temp_raws.push(raw);
+                let off = u32::try_from(temp_folded_buf.len())
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "temp folded arena exceeds 4 GiB"))?;
+                temp_folded_offs.push(off);
+                temp_folded_buf.extend_from_slice(&fold_buf);
             }
         }
     }
+    let temp_folded_end = u32::try_from(temp_folded_buf.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "temp folded arena exceeds 4 GiB"))?;
+    temp_folded_offs.push(temp_folded_end);
     if total_entries > u32::MAX as usize {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "entries exceed u32"));
     }
 
     // 2. Sort unique names by `(folded, raw)` so final `NameId` is exact lexical rank!
     let num_names = temp_raws.len();
+    let temp_folded_slice = |id: u32| -> &[u8] {
+        let i = id as usize;
+        &temp_folded_buf[temp_folded_offs[i] as usize..temp_folded_offs[i + 1] as usize]
+    };
     let mut sorted_temp_ids: Vec<u32> = (0..num_names as u32).collect();
     sorted_temp_ids.sort_unstable_by(|&a, &b| {
-        temp_foldeds[a as usize]
-            .cmp(&temp_foldeds[b as usize])
-            .then_with(|| temp_raws[a as usize].cmp(&temp_raws[b as usize]))
+        temp_folded_slice(a)
+            .cmp(temp_folded_slice(b))
+            .then_with(|| temp_raws[a as usize].cmp(temp_raws[b as usize]))
     });
 
     let mut temp_to_final = vec![0u32; num_names];
@@ -1228,8 +1241,8 @@ fn build_columns(walk: &WalkResult, meta: SnapshotBuildMeta) -> io::Result<Built
         temp_to_final[temp_id as usize] = final_id as u32;
     }
 
-    // 3. Build folded_arena, folded_offs, raw_arena, raw_refs, bit_planes, frequency-ranked extensions
-    let mut folded_arena: Vec<u8> = Vec::with_capacity(num_names * 24);
+    // 3. Build folded_arena, folded_offs, raw_arena, raw_refs, bit_planes
+    let mut folded_arena: Vec<u8> = Vec::with_capacity(temp_folded_buf.len() + num_names);
     let mut folded_offs: Vec<u32> = Vec::with_capacity(num_names + 1);
     let mut raw_arena: Vec<u8> = Vec::with_capacity(num_names * 10);
     let mut raw_refs: Vec<u32> = Vec::with_capacity(num_names);
@@ -1237,12 +1250,9 @@ fn build_columns(walk: &WalkResult, meta: SnapshotBuildMeta) -> io::Result<Built
     let plane_words = num_names.div_ceil(64);
     let mut bit_planes = vec![0u64; NUM_PLANES * plane_words];
 
-    let mut ext_counts: FxHashMap<Vec<u8>, u32> = FxHashMap::default();
-    let mut temp_name_exts: Vec<Option<Vec<u8>>> = Vec::with_capacity(num_names);
-
     for (final_id, &temp_id) in sorted_temp_ids.iter().enumerate() {
-        let folded = &temp_foldeds[temp_id as usize];
-        let raw = &temp_raws[temp_id as usize];
+        let folded = temp_folded_slice(temp_id);
+        let raw = temp_raws[temp_id as usize];
 
         let f_off = u32::try_from(folded_arena.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "folded_arena exceeds 4 GiB"))?;
@@ -1283,26 +1293,15 @@ fn build_columns(walk: &WalkResult, meta: SnapshotBuildMeta) -> io::Result<Built
             }
             prev = b;
         }
-
-        if let Some(ext) = extract_ext(folded) {
-            if ext.len() <= MAX_INTERNED_EXT_LEN {
-                let ev = ext.to_vec();
-                *ext_counts.entry(ev.clone()).or_insert(0) += 1;
-                temp_name_exts.push(Some(ev));
-            } else {
-                temp_name_exts.push(Some(Vec::new())); // marker for EXT_LONG_FALLBACK
-            }
-        } else {
-            temp_name_exts.push(None);
-        }
     }
     let f_end = u32::try_from(folded_arena.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "folded_arena exceeds 4 GiB"))?;
     folded_offs.push(f_end);
 
-    // Drop large temporary name vectors IMMEDIATELY to slash peak RSS!
+    // Drop large temporary name buffers IMMEDIATELY to slash peak RSS!
     drop(temp_raws);
-    drop(temp_foldeds);
+    drop(temp_folded_buf);
+    drop(temp_folded_offs);
     drop(sorted_temp_ids);
 
     // Precompute plane popcounts for header storage (instant cold open!)
@@ -1316,36 +1315,52 @@ fn build_columns(walk: &WalkResult, meta: SnapshotBuildMeta) -> io::Result<Built
         plane_popcounts[p] = sum;
     }
 
-    // Build sorted extension table keeping the MOST FREQUENT short extensions if > 65,533
+    // Build sorted extension table borrowing `&[u8]` directly from `folded_arena` (0 per-name heap allocs!)
+    let mut ext_counts: FxHashMap<&[u8], u32> = FxHashMap::default();
+    for nid in 0..num_names {
+        let s = folded_offs[nid] as usize;
+        let e = (folded_offs[nid + 1] as usize).saturating_sub(1);
+        let folded = &folded_arena[s..e];
+        if let Some(ext) = extract_ext(folded) {
+            if ext.len() <= MAX_INTERNED_EXT_LEN {
+                *ext_counts.entry(ext).or_insert(0) += 1;
+            }
+        }
+    }
+
     let max_interned = (u16::MAX as usize) - 2;
-    let mut ext_entries: Vec<(Vec<u8>, u32)> = ext_counts.into_iter().collect();
+    let mut ext_entries: Vec<(&[u8], u32)> = ext_counts.into_iter().collect();
     let ext_table_truncated = ext_entries.len() > max_interned;
     if ext_table_truncated {
         ext_entries.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ext_entries.truncate(max_interned);
     }
-    let mut ext_list: Vec<Vec<u8>> = ext_entries.into_iter().map(|(k, _)| k).collect();
+    let mut ext_list: Vec<&[u8]> = ext_entries.into_iter().map(|(k, _)| k).collect();
     ext_list.sort_unstable();
 
-    let mut ext_map: FxHashMap<Vec<u8>, u16> = FxHashMap::default();
+    let mut ext_map: FxHashMap<&[u8], u16> =
+        FxHashMap::with_capacity_and_hasher(ext_list.len(), Default::default());
     let mut ext_arena: Vec<u8> = Vec::new();
     let mut ext_offs: Vec<u32> = Vec::with_capacity(ext_list.len() + 2);
     ext_offs.push(0); // id 0 = ""
-    for (idx, ext) in ext_list.iter().enumerate() {
+    for (idx, &ext) in ext_list.iter().enumerate() {
         let eid = (idx + 1) as u16;
         ext_offs.push(ext_arena.len() as u32);
         ext_arena.extend_from_slice(ext);
-        ext_map.insert(ext.clone(), eid);
+        ext_map.insert(ext, eid);
     }
     ext_offs.push(ext_arena.len() as u32);
     let num_exts = ext_list.len() + 1;
 
     let mut name_ext_id: Vec<u16> = Vec::with_capacity(num_names);
-    for opt in temp_name_exts {
-        match opt {
+    for nid in 0..num_names {
+        let s = folded_offs[nid] as usize;
+        let e = (folded_offs[nid + 1] as usize).saturating_sub(1);
+        let folded = &folded_arena[s..e];
+        match extract_ext(folded) {
             None => name_ext_id.push(0),
-            Some(v) if v.is_empty() => name_ext_id.push(EXT_LONG_FALLBACK),
-            Some(v) => name_ext_id.push(*ext_map.get(&v).unwrap_or(&EXT_LONG_FALLBACK)),
+            Some(ext) if ext.len() > MAX_INTERNED_EXT_LEN => name_ext_id.push(EXT_LONG_FALLBACK),
+            Some(ext) => name_ext_id.push(*ext_map.get(ext).unwrap_or(&EXT_LONG_FALLBACK)),
         }
     }
     drop(ext_map);

@@ -248,6 +248,14 @@ impl TermCache {
         best
     }
 
+    fn clear(&mut self) {
+        self.map.clear();
+        self.map.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
+        self.total_bytes = 0;
+    }
+
     fn insert(&mut self, key: TermCacheKey, val: Arc<NameSet>) {
         if self.map.contains_key(&key) {
             return;
@@ -491,8 +499,8 @@ pub struct SearchEngine {
 impl SearchEngine {
     pub fn new(snapshot: Arc<Snapshot>) -> Self {
         let threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 8))
-            .unwrap_or(6);
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(4);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .start_handler(|_| {
@@ -508,6 +516,11 @@ impl SearchEngine {
             next_handle: AtomicU64::new(1),
             handles: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Drop cached name-match sets (up to 64 MiB) to minimize idle memory footprint.
+    pub fn clear_term_cache(&self) {
+        self.term_cache.lock().unwrap().clear();
     }
 
     pub fn snapshot(&self) -> &Snapshot {

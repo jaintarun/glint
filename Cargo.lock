@@ -2174,6 +2174,7 @@ dependencies = [
 name = "glint-app"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "glint-core",
  "gpui-kit",
  "image",

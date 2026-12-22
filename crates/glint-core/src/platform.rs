@@ -98,3 +98,92 @@ pub fn local_utc_offset_secs(unix_ts: i64) -> i64 {
         tm.tm_gmtoff as i64
     }
 }
+
+/// Ask the OS allocator to purge freed dirty pages back to the kernel immediately.
+///
+/// On macOS, `xzone_malloc` / `libmalloc` retains freed arenas after bursts (indexing,
+/// compaction, large directory diffs, or preview decoding) which inflates `phys_footprint`.
+/// Calling `malloc_zone_pressure_relief(NULL, 0)` releases empty/reclaimable pages across
+/// all default zones with minimal CPU cost.
+#[cfg(target_os = "macos")]
+pub fn release_unused_memory() {
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: libc::size_t) -> libc::size_t;
+    }
+    unsafe {
+        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn release_unused_memory() {}
+
+/// Lightweight self-process resource telemetry (single `proc_pid_rusage` syscall on macOS).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcessStats {
+    pub phys_footprint_bytes: u64,
+    pub resident_bytes: u64,
+    pub cpu_user_ms: u64,
+    pub cpu_sys_ms: u64,
+    pub idle_wakeups: u64,
+}
+
+#[cfg(target_os = "macos")]
+pub fn current_process_stats() -> Option<ProcessStats> {
+    // RUSAGE_INFO_V4 = 4 (macOS 10.13+)
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V4,
+            (&mut info as *mut libc::rusage_info_v4).cast(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // Convert Mach absolute time ticks (ri_user_time / ri_system_time) to milliseconds.
+    #[repr(C)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+    unsafe extern "C" {
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> libc::c_int;
+    }
+    let mut tb = MachTimebaseInfo { numer: 1, denom: 1 };
+    unsafe {
+        mach_timebase_info(&mut tb);
+    }
+    let to_ms = |ticks: u64| -> u64 {
+        ((ticks as u128 * tb.numer as u128) / (tb.denom as u128 * 1_000_000)) as u64
+    };
+    Some(ProcessStats {
+        phys_footprint_bytes: info.ri_phys_footprint,
+        resident_bytes: info.ri_resident_size,
+        cpu_user_ms: to_ms(info.ri_user_time),
+        cpu_sys_ms: to_ms(info.ri_system_time),
+        idle_wakeups: info.ri_pkg_idle_wkups,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn current_process_stats() -> Option<ProcessStats> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_stats_and_pressure_relief_work() {
+        release_unused_memory();
+        #[cfg(target_os = "macos")]
+        {
+            let st = current_process_stats().expect("proc_pid_rusage should succeed on macOS");
+            assert!(st.phys_footprint_bytes > 0);
+            assert!(st.resident_bytes > 0);
+        }
+    }
+}

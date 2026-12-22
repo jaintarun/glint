@@ -16,14 +16,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use async_channel::{Receiver, Sender};
 use glint_core::{
     FsEventWatcher, HighlightSpan, LiveIndex, QueryOptions, ResultRow, SearchHandle, Snapshot,
-    SnapshotBuildMeta, SortDir, SortKey, SortSpec, current_event_id, volume_uuid_for_path, walk,
-    write_walk_to_snapshot_atomic,
+    SnapshotBuildMeta, SortDir, SortKey, SortSpec, current_event_id, current_process_stats,
+    release_unused_memory, volume_uuid_for_path, walk, write_walk_to_snapshot_atomic,
 };
 use gpui_kit::assets::Assets;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -180,6 +180,42 @@ struct SharedBackend {
     status: EngineStatus,
     needs_ui_refresh: bool,
     reindexing: Arc<AtomicBool>,
+    ui_wake_tx: Sender<()>,
+}
+
+impl SharedBackend {
+    #[inline]
+    fn notify_ui(&self) {
+        let _ = self.ui_wake_tx.try_send(());
+    }
+}
+
+fn trace_stats_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GLINT_TRACE_STATS").is_ok_and(|v| v == "1"))
+}
+
+fn log_trace_stats(tag: &str, live: Option<&LiveIndex>) {
+    if !trace_stats_enabled() {
+        return;
+    }
+    if let Some(st) = current_process_stats() {
+        let m = live.map(|l| l.metrics());
+        eprintln!(
+            "[glint-stats:{tag}] footprint={:.1}MB rss={:.1}MB cpu_user={}ms cpu_sys={}ms idle_wkups={} batches={} dirs={} files_stat={} debounced={} denials={} denied_hits={}",
+            st.phys_footprint_bytes as f64 / (1024.0 * 1024.0),
+            st.resident_bytes as f64 / (1024.0 * 1024.0),
+            st.cpu_user_ms,
+            st.cpu_sys_ms,
+            st.idle_wakeups,
+            m.as_ref().map_or(0, |x| x.batches_applied),
+            m.as_ref().map_or(0, |x| x.dirs_enumerated),
+            m.as_ref().map_or(0, |x| x.files_stat_updated),
+            m.as_ref().map_or(0, |x| x.large_dir_debounced),
+            m.as_ref().map_or(0, |x| x.permission_denials),
+            m.as_ref().map_or(0, |x| x.denied_cache_hits),
+        );
+    }
 }
 
 // --- Virtualized DataTable Delegate (13.6M+ rows via sliding 256-row window cache) ---
@@ -259,6 +295,12 @@ impl GlintTableDelegate {
         self.cache_offset = 0;
         self.cache_rows.clear();
         self.sync_column_sort_indicators();
+    }
+
+    fn clear_row_cache(&mut self) {
+        self.cache_offset = 0;
+        self.cache_rows.clear();
+        self.cache_rows.shrink_to_fit();
     }
 
     fn sync_column_sort_indicators(&mut self) {
@@ -582,13 +624,13 @@ struct GlintApp {
     status_snapshot: EngineStatus,
     ui_refresh_pending: bool,
     last_live_refresh: Option<Instant>,
-    was_window_active: bool,
+    live_refresh_timer_armed: bool,
     active_cancel: Option<Arc<AtomicBool>>,
     history: SearchHistory,
     history_open: bool,
     history_selected: usize,
     history_scroll: ScrollHandle,
-    last_input_change: Option<Instant>,
+    history_settle_gen: u64,
     last_recorded_sig: Option<(String, bool, bool, ScopeFilter)>,
     preview_open: bool,
     preview_gen: u64,
@@ -608,14 +650,14 @@ struct GlintApp {
     last_table_width_px: i32,
     search_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     table_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    mac_events: Arc<Mutex<Receiver<MacEvent>>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl GlintApp {
     fn new(
         backend: Arc<Mutex<SharedBackend>>,
-        mac_events: Arc<Mutex<Receiver<MacEvent>>>,
+        backend_wake_rx: Receiver<()>,
+        mac_events: Receiver<MacEvent>,
         settings: AppSettings,
         initial_hotkey_err: Option<String>,
         window: &mut Window,
@@ -627,8 +669,10 @@ impl GlintApp {
 
         let sort_spec = Arc::new(Mutex::new(SortSpec::default()));
         let sort_shared = Arc::clone(&sort_spec);
+        let (sort_tx, sort_rx) = async_channel::bounded::<SortSpec>(4);
         let delegate = GlintTableDelegate::new(move |spec| {
             *sort_shared.lock().unwrap() = spec;
+            let _ = sort_tx.try_send(spec);
         });
         let table_state = cx.new(|cx| {
             TableState::new(delegate, window, cx)
@@ -645,16 +689,28 @@ impl GlintApp {
 
         let mut subscriptions = Vec::new();
 
-        // Live keystroke search subscription
+        // Live keystroke search subscription + one-shot debounced history settle timer (0 idle timers!)
         subscriptions.push(cx.subscribe_in(&input_state, window, {
             let input_state = input_state.clone();
             move |this, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
                     let q = input_state.read(cx).value().to_string();
                     this.last_query = q;
-                    this.last_input_change = Some(Instant::now());
+                    this.history_settle_gen = this.history_settle_gen.wrapping_add(1);
+                    let settle_gen = this.history_settle_gen;
                     this.history_selected = 0;
                     this.run_search(cx);
+                    if !this.last_query.trim().is_empty() {
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(HISTORY_SETTLE_DELAY).await;
+                            let _ = this.update(cx, |app, _| {
+                                if app.history_settle_gen == settle_gen && app.last_hits > 0 {
+                                    app.record_current_query(false);
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                 }
                 InputEvent::PressEnter { .. } => {
                     if this.history_open {
@@ -691,7 +747,7 @@ impl GlintApp {
                         this.selected_path = Some(path.clone());
                         spawn_open(&path);
                         if this.settings.hide_on_open {
-                            macos::hide_to_menubar();
+                            this.hide_window(cx);
                         }
                     }
                     cx.notify();
@@ -700,19 +756,20 @@ impl GlintApp {
             }
         }));
 
-        // Instant Spotlight/Raycast auto-hide when clicking outside Glint (window deactivation)
+        // Instant Spotlight/Raycast auto-hide + idle memory trimming on window deactivation
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 if this.recording_hotkey {
                     this.cancel_hotkey_recording(cx);
                 }
-                if !macos::is_driver_mode()
-                    && this.settings.hide_on_blur
-                    && !this.settings_open
-                    && !this.suppress_blur_hide
-                {
-                    this.history_open = false;
-                    macos::hide_to_menubar();
+                if !macos::is_driver_mode() && !this.settings_open && !this.suppress_blur_hide {
+                    if this.settings.hide_on_blur {
+                        this.history_open = false;
+                        macos::hide_to_menubar();
+                    }
+                    if this.settings.hide_on_blur || macos::is_hidden() {
+                        this.trim_memory_while_hidden(cx);
+                    }
                 }
                 this.suppress_blur_hide = false;
             } else {
@@ -721,6 +778,11 @@ impl GlintApp {
                     this.ui_refresh_pending = false;
                     this.last_live_refresh = Some(Instant::now());
                     this.run_search_live(cx);
+                } else if this.preview_open
+                    && this.preview_data.is_none()
+                    && this.selected_path.is_some()
+                {
+                    this.refresh_preview(cx);
                 }
             }
         }));
@@ -759,60 +821,33 @@ impl GlintApp {
             }
         }));
 
-        // Poll macOS native events (50ms) + background indexer / settle history (250ms)
+        // 1. Event-driven macOS hotkey / menu bar receiver (0 idle wakeups/sec, 0ms latency!)
         cx.spawn_in(window, async move |this, cx| {
-            let mut tick: u32 = 0;
-            loop {
-                cx.background_executor().timer(Duration::from_millis(50)).await;
-                tick = tick.wrapping_add(1);
+            while let Ok(first) = mac_events.recv().await {
+                let mut batch = vec![first];
+                while let Ok(ev) = mac_events.try_recv() {
+                    batch.push(ev);
+                }
                 let keep_going = this.update_in(cx, |app, window, cx| {
-                    // 1. Drain native macOS hotkey / menu bar events immediately
-                    let pending_events: Vec<MacEvent> = {
-                        let rx = app.mac_events.lock().unwrap();
-                        let mut out = Vec::new();
-                        while let Ok(ev) = rx.try_recv() {
-                            out.push(ev);
-                        }
-                        out
-                    };
-                    for ev in pending_events {
-                        match ev {
-                            MacEvent::FocusSearch => {
-                                app.input_state.update(cx, |s, cx| s.focus(window, cx));
-                                if app.ui_refresh_pending {
-                                    app.ui_refresh_pending = false;
-                                    app.last_live_refresh = Some(Instant::now());
-                                    app.run_search_live(cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            }
-                            MacEvent::ShowHistory => {
-                                app.history_open = true;
-                                app.history_selected = 0;
-                                app.input_state.update(cx, |s, cx| s.focus(window, cx));
-                                cx.notify();
-                            }
-                            MacEvent::TogglePreview => {
-                                app.toggle_preview(cx);
-                            }
-                            MacEvent::OpenSettings => {
-                                app.open_settings_modal(cx);
-                            }
-                            MacEvent::Reindex => {
-                                app.trigger_reindex();
-                            }
-                            MacEvent::Quit => {
-                                cx.quit();
-                                return;
-                            }
-                        }
-                    }
+                    app.handle_mac_events(batch, window, cx);
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
-                    // 1b. Sync selected path + preview if user re-sorted via table column header
-                    let cur_sort = *app.sort_spec.lock().unwrap();
-                    if cur_sort != app.last_applied_sort {
-                        app.last_applied_sort = cur_sort;
+        // 2. Event-driven table column-sort preview sync (0 polling!)
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(spec) = sort_rx.recv().await {
+                let mut latest = spec;
+                while let Ok(more) = sort_rx.try_recv() {
+                    latest = more;
+                }
+                let keep_going = this.update_in(cx, |app, _, cx| {
+                    if latest != app.last_applied_sort {
+                        app.last_applied_sort = latest;
                         if let Some(ix) = app.selected_row {
                             let new_path = app
                                 .table_state
@@ -824,51 +859,19 @@ impl GlintApp {
                             }
                         }
                     }
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
-                    // 2. Every 250ms: sync backend status + idle-settle search history.
-                    // Avoid waking GPUI or re-sorting 13M+ rows while idle or hidden in menu bar!
-                    if tick % 5 == 0 {
-                        let (status, should_refresh) = {
-                            let mut guard = app.backend.lock().unwrap();
-                            let refresh = guard.needs_ui_refresh;
-                            guard.needs_ui_refresh = false;
-                            (guard.status.clone(), refresh)
-                        };
-                        let status_changed = status != app.status_snapshot;
-                        if status_changed {
-                            app.status_snapshot = status;
-                        }
-
-                        if let Some(t) = app.last_input_change {
-                            if t.elapsed() >= HISTORY_SETTLE_DELAY && app.last_hits > 0 {
-                                app.record_current_query(false);
-                                app.last_input_change = None;
-                            }
-                        }
-
-                        if should_refresh {
-                            app.ui_refresh_pending = true;
-                        }
-
-                        let is_active = window.is_window_active();
-                        let just_activated = is_active && !app.was_window_active;
-                        app.was_window_active = is_active;
-
-                        let initial_populate = app.last_hits == 0 && app.last_query.is_empty();
-                        let throttle_ok = just_activated
-                            || initial_populate
-                            || app
-                                .last_live_refresh
-                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
-
-                        if app.ui_refresh_pending && (is_active || initial_populate) && throttle_ok {
-                            app.ui_refresh_pending = false;
-                            app.last_live_refresh = Some(Instant::now());
-                            app.run_search_live(cx);
-                        } else if status_changed && is_active {
-                            cx.notify();
-                        }
-                    }
+        // 3. Event-driven background indexer & live FSEvents wakeup receiver (0 idle wakeups/sec!)
+        cx.spawn_in(window, async move |this, cx| {
+            while backend_wake_rx.recv().await.is_ok() {
+                let keep_going = this.update_in(cx, |app, window, cx| {
+                    app.handle_backend_wake(window, cx);
                 });
                 if keep_going.is_err() {
                     break;
@@ -897,13 +900,13 @@ impl GlintApp {
             status_snapshot,
             ui_refresh_pending: false,
             last_live_refresh: None,
-            was_window_active: true,
+            live_refresh_timer_armed: false,
             active_cancel: None,
             history: SearchHistory::load_default(),
             history_open: false,
             history_selected: 0,
             history_scroll: ScrollHandle::new(),
-            last_input_change: None,
+            history_settle_gen: 0,
             last_recorded_sig: None,
             preview_open: false,
             preview_gen: 0,
@@ -923,11 +926,137 @@ impl GlintApp {
             last_table_width_px: 0,
             search_bounds: Rc::new(Cell::new(None)),
             table_bounds: Rc::new(Cell::new(None)),
-            mac_events,
             _subscriptions: subscriptions,
         };
         app.run_search(cx);
         app
+    }
+
+    fn handle_mac_events(
+        &mut self,
+        events: Vec<MacEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for ev in events {
+            match ev {
+                MacEvent::FocusSearch => {
+                    self.input_state.update(cx, |s, cx| s.focus(window, cx));
+                    if self.ui_refresh_pending {
+                        self.ui_refresh_pending = false;
+                        self.last_live_refresh = Some(Instant::now());
+                        self.run_search_live(cx);
+                    } else {
+                        if self.preview_open
+                            && self.preview_data.is_none()
+                            && self.selected_path.is_some()
+                        {
+                            self.refresh_preview(cx);
+                        }
+                        cx.notify();
+                    }
+                }
+                MacEvent::ShowHistory => {
+                    self.history_open = true;
+                    self.history_selected = 0;
+                    self.input_state.update(cx, |s, cx| s.focus(window, cx));
+                    cx.notify();
+                }
+                MacEvent::TogglePreview => {
+                    self.toggle_preview(cx);
+                }
+                MacEvent::OpenSettings => {
+                    self.open_settings_modal(cx);
+                }
+                MacEvent::Reindex => {
+                    self.trigger_reindex();
+                }
+                MacEvent::Quit => {
+                    cx.quit();
+                    return;
+                }
+            }
+        }
+    }
+
+    fn handle_backend_wake(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (status, should_refresh) = {
+            let mut guard = self.backend.lock().unwrap();
+            let refresh = guard.needs_ui_refresh;
+            guard.needs_ui_refresh = false;
+            (guard.status.clone(), refresh)
+        };
+        let status_changed = status != self.status_snapshot;
+        if status_changed {
+            self.status_snapshot = status;
+        }
+        if should_refresh {
+            self.ui_refresh_pending = true;
+        }
+
+        let is_active = window.is_window_active();
+        let initial_populate = self.last_hits == 0 && self.last_query.is_empty();
+
+        if self.ui_refresh_pending && (is_active || initial_populate) {
+            let throttle_ok = initial_populate
+                || self
+                    .last_live_refresh
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+            if throttle_ok {
+                self.ui_refresh_pending = false;
+                self.last_live_refresh = Some(Instant::now());
+                self.run_search_live(cx);
+            } else if !self.live_refresh_timer_armed {
+                // Coalesce bursty FSEvents to at most 1 live UI refresh/sec while window is visible;
+                // zero timers exist once the burst settles or while hidden!
+                self.live_refresh_timer_armed = true;
+                let wait = Duration::from_secs(1)
+                    .saturating_sub(self.last_live_refresh.unwrap().elapsed());
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        app.live_refresh_timer_armed = false;
+                        if app.ui_refresh_pending && window.is_window_active() {
+                            app.ui_refresh_pending = false;
+                            app.last_live_refresh = Some(Instant::now());
+                            app.run_search_live(cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+        } else if status_changed && is_active {
+            cx.notify();
+        }
+    }
+
+    fn hide_window(&mut self, cx: &mut Context<Self>) {
+        self.history_open = false;
+        macos::hide_to_menubar();
+        self.trim_memory_while_hidden(cx);
+    }
+
+    /// Free transient UI/preview/search caches and return dirty malloc pages to macOS when hidden.
+    /// Zero flicker on re-show: selection, scroll position, and active query stay intact, and
+    /// an open preview reloads asynchronously in ~5ms on activation.
+    fn trim_memory_while_hidden(&mut self, cx: &mut Context<Self>) {
+        // 1. Drop decoded preview bitmap/text & release Metal atlas texture
+        if self.preview_data.is_some() || self.preview_loading_path.is_some() {
+            self.preview_gen = self.preview_gen.wrapping_add(1);
+            self.preview_loading_path = None;
+            self.set_preview_data(None, cx);
+        }
+        // 2. Shrink sliding 256-row table cache
+        self.table_state.update(cx, |table, _| {
+            table.delegate_mut().clear_row_cache();
+        });
+        // 3. Clear SearchEngine's TermCache (up to 64 MiB) & return freed malloc arenas to macOS
+        let live_opt = self.backend.lock().unwrap().live.clone();
+        if let Some(ref live) = live_opt {
+            live.trim_idle_caches();
+        }
+        release_unused_memory();
+        log_trace_stats("hide", live_opt.as_deref());
     }
 
     fn sync_responsive_columns(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -1147,7 +1276,7 @@ impl GlintApp {
         self.last_query = entry.query.clone();
         self.history_open = false;
         self.history_selected = 0;
-        self.last_input_change = None;
+        self.history_settle_gen = self.history_settle_gen.wrapping_add(1);
         self.input_state.update(cx, |s, cx| {
             s.set_value(entry.query.clone(), window, cx);
             s.focus(window, cx);
@@ -1352,7 +1481,7 @@ impl GlintApp {
         if let Some(p) = self.current_selected_path(cx) {
             spawn_open(&p);
             if self.settings.hide_on_open {
-                macos::hide_to_menubar();
+                self.hide_window(cx);
             }
         }
     }
@@ -1362,7 +1491,7 @@ impl GlintApp {
         if let Some(p) = self.current_selected_path(cx) {
             let _ = Command::new("open").arg("-R").arg(&p).spawn();
             if self.settings.hide_on_open {
-                macos::hide_to_menubar();
+                self.hide_window(cx);
             }
         }
     }
@@ -3298,8 +3427,7 @@ impl Render for GlintApp {
                 if this.settings_open {
                     this.close_settings_modal(window, cx);
                 } else {
-                    this.history_open = false;
-                    macos::hide_to_menubar();
+                    this.hide_window(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
@@ -3321,10 +3449,10 @@ impl Render for GlintApp {
                     this.input_state.update(cx, |s, cx| s.focus(window, cx));
                     cx.notify();
                 } else if this.settings.escape_hides_window {
-                    macos::hide_to_menubar();
+                    this.hide_window(cx);
                 } else if !this.last_query.is_empty() {
                     this.last_query.clear();
-                    this.last_input_change = None;
+                    this.history_settle_gen = this.history_settle_gen.wrapping_add(1);
                     this.input_state
                         .update(cx, |s, cx| s.set_value("", window, cx));
                     this.run_search(cx);
@@ -3952,7 +4080,10 @@ fn spawn_backend_driver(backend: Arc<Mutex<SharedBackend>>) {
                             total_indexed: total,
                         };
                         g.needs_ui_refresh = true;
+                        g.notify_ui();
                     }
+                    release_unused_memory();
+                    log_trace_stats("startup-mmap", Some(&live));
                     Some((live, Some(start_ev)))
                 }
                 _ => None,
@@ -3961,18 +4092,20 @@ fn spawn_backend_driver(backend: Arc<Mutex<SharedBackend>>) {
             None
         };
 
+        // 1.0s FSEvents coalescing halves idle kernel wakeups while keeping live search <1s fresh.
         let (live, watcher) = match loaded_live {
             Some((live, since_ev)) => {
-                let watcher = FsEventWatcher::start(root, since_ev, 0.5, true).ok();
+                let watcher = FsEventWatcher::start(root, since_ev, 1.0, true).ok();
                 (live, watcher)
             }
             None => {
                 // First run or volume UUID mismatch: start FSEvents BEFORE walking so zero events are missed!
                 let start_ev = current_event_id();
-                let watcher = FsEventWatcher::start(root, Some(start_ev), 0.5, true).ok();
+                let watcher = FsEventWatcher::start(root, Some(start_ev), 1.0, true).ok();
                 {
                     let mut g = backend.lock().unwrap();
                     g.status = EngineStatus::Loading("Indexing macOS filesystem…".to_string());
+                    g.notify_ui();
                 }
                 match walk::scan_root(b"/", 8) {
                     Ok(w) => {
@@ -3981,9 +4114,13 @@ fn spawn_backend_driver(backend: Arc<Mutex<SharedBackend>>) {
                             generation: 1,
                             volume_uuid: current_uuid,
                         };
-                        if let Err(e) = write_walk_to_snapshot_atomic(&db_path, &w, meta) {
+                        let write_res = write_walk_to_snapshot_atomic(&db_path, &w, meta);
+                        drop(w);
+                        release_unused_memory();
+                        if let Err(e) = write_res {
                             let mut g = backend.lock().unwrap();
                             g.status = EngineStatus::Error(format!("save index: {e}"));
+                            g.notify_ui();
                             return;
                         }
                         match Snapshot::open_mmap(&db_path) {
@@ -3998,12 +4135,15 @@ fn spawn_backend_driver(backend: Arc<Mutex<SharedBackend>>) {
                                         total_indexed: total,
                                     };
                                     g.needs_ui_refresh = true;
+                                    g.notify_ui();
                                 }
+                                log_trace_stats("startup-walk", Some(&live));
                                 (live, watcher)
                             }
                             Err(e) => {
                                 let mut g = backend.lock().unwrap();
                                 g.status = EngineStatus::Error(format!("open index: {e}"));
+                                g.notify_ui();
                                 return;
                             }
                         }
@@ -4011,6 +4151,7 @@ fn spawn_backend_driver(backend: Arc<Mutex<SharedBackend>>) {
                     Err(e) => {
                         let mut g = backend.lock().unwrap();
                         g.status = EngineStatus::Error(format!("scan /: {e}"));
+                        g.notify_ui();
                         return;
                     }
                 }
@@ -4024,6 +4165,8 @@ fn spawn_backend_driver(backend: Arc<Mutex<SharedBackend>>) {
                 format!("{home}/.cache/glint")
             };
             let rx = watcher.receiver();
+            let mut last_pressure_relief = Instant::now();
+            let mut first_catchup_relieved = false;
             while let Ok(mut batch) = rx.recv() {
                 // Drain any immediately queued batches into one coalesced batch to avoid redundant work.
                 while let Ok(more) = rx.try_recv() {
@@ -4035,6 +4178,9 @@ fn spawn_backend_driver(backend: Arc<Mutex<SharedBackend>>) {
                         batch.max_event_id = more.max_event_id;
                     }
                 }
+                let batch_size = batch.dirty_files.len()
+                    + batch.dirty_dirs.len()
+                    + batch.must_rescan_roots.len();
                 let only_glint_cache = !batch.full_rescan_needed
                     && batch
                         .must_rescan_roots
@@ -4062,7 +4208,15 @@ fn spawn_backend_driver(backend: Arc<Mutex<SharedBackend>>) {
                         };
                         if !only_glint_cache {
                             g.needs_ui_refresh = true;
+                            g.notify_ui();
                         }
+                    }
+                    if (!first_catchup_relieved && batch_size >= 8)
+                        || (batch_size >= 128 && last_pressure_relief.elapsed() >= Duration::from_secs(30))
+                    {
+                        first_catchup_relieved = true;
+                        last_pressure_relief = Instant::now();
+                        release_unused_memory();
                     }
                     if live.needs_full_rescan() {
                         run_full_reindex(&backend);
@@ -4080,6 +4234,8 @@ fn spawn_backend_driver(backend: Arc<Mutex<SharedBackend>>) {
                                 total_indexed: new_snap.num_entries(),
                             };
                             g.needs_ui_refresh = true;
+                            g.notify_ui();
+                            log_trace_stats("compact", Some(&live));
                         }
                     }
                 }
@@ -4108,6 +4264,7 @@ fn run_full_reindex(backend: &Arc<Mutex<SharedBackend>>) {
     {
         let mut g = backend.lock().unwrap();
         g.status = EngineStatus::Loading("Re-indexing macOS filesystem…".to_string());
+        g.notify_ui();
     }
     if let Ok(w) = walk::scan_root(b"/", 8) {
         let meta = SnapshotBuildMeta {
@@ -4115,7 +4272,10 @@ fn run_full_reindex(backend: &Arc<Mutex<SharedBackend>>) {
             generation: 1,
             volume_uuid: uuid,
         };
-        if write_walk_to_snapshot_atomic(&db_path, &w, meta).is_ok() {
+        let wrote_ok = write_walk_to_snapshot_atomic(&db_path, &w, meta).is_ok();
+        drop(w);
+        release_unused_memory();
+        if wrote_ok {
             if let Ok(snap) = Snapshot::open_mmap(&db_path) {
                 let snap = Arc::new(snap);
                 let total = snap.num_entries();
@@ -4133,6 +4293,8 @@ fn run_full_reindex(backend: &Arc<Mutex<SharedBackend>>) {
                     g.live = Some(live);
                 }
                 g.needs_ui_refresh = true;
+                g.notify_ui();
+                log_trace_stats("reindex", g.live.as_deref());
             }
         }
     }
@@ -4255,11 +4417,13 @@ fn format_number(n: usize) -> String {
 }
 
 fn main() {
+    let (ui_wake_tx, ui_wake_rx) = async_channel::bounded::<()>(1);
     let backend = Arc::new(Mutex::new(SharedBackend {
         live: None,
         status: EngineStatus::Loading("Opening index…".to_string()),
         needs_ui_refresh: false,
         reindexing: Arc::new(AtomicBool::new(false)),
+        ui_wake_tx,
     }));
     spawn_backend_driver(Arc::clone(&backend));
 
@@ -4279,7 +4443,6 @@ fn main() {
 
         let settings = AppSettings::load_default();
         let (mac_rx, initial_hotkey_err) = macos::init_macos_integration(settings.global_hotkey);
-        let mac_events = Arc::new(Mutex::new(mac_rx));
 
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_window_closed(|cx, _| {
@@ -4343,7 +4506,8 @@ fn main() {
         };
 
         let backend_for_win = Arc::clone(&backend);
-        let mac_events_for_win = Arc::clone(&mac_events);
+        let wake_rx_for_win = ui_wake_rx.clone();
+        let mac_rx_for_win = mac_rx.clone();
         gpui_kit::open_window(window_options, cx, move |window, cx| {
             window.set_window_title("Glint");
             if !macos::is_driver_mode() {
@@ -4357,7 +4521,8 @@ fn main() {
             cx.new(|cx| {
                 GlintApp::new(
                     Arc::clone(&backend_for_win),
-                    Arc::clone(&mac_events_for_win),
+                    wake_rx_for_win.clone(),
+                    mac_rx_for_win.clone(),
                     settings,
                     initial_hotkey_err,
                     window,

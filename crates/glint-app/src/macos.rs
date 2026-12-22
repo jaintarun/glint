@@ -6,8 +6,9 @@
 //! - Native `NSStatusBar` menu bar icon (SF Symbol `magnifyingglass`) with dynamic shortcut label.
 //! - Active-Space / full-screen-auxiliary show/focus and clean dismiss returning focus to the previous app.
 
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::OnceLock;
+
+use async_channel::{Receiver, Sender};
 
 use crate::settings::HotkeySpec;
 
@@ -25,7 +26,7 @@ static EVENT_TX: OnceLock<Sender<MacEvent>> = OnceLock::new();
 
 fn emit(ev: MacEvent) {
     if let Some(tx) = EVENT_TX.get() {
-        let _ = tx.send(ev);
+        let _ = tx.try_send(ev);
     }
 }
 
@@ -530,6 +531,24 @@ mod imp {
         }
     }
 
+    pub fn is_app_hidden() -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        if app.isHidden() {
+            return true;
+        }
+        let windows = app.windows();
+        for i in 0..windows.count() {
+            let win = windows.objectAtIndex(i);
+            if win.canBecomeKeyWindow() && win.isVisible() {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Hide Glint completely (out of sight, out of Dock/Cmd+Tab), restoring focus to the previous app.
     pub fn hide_app() {
         let Some(mtm) = MainThreadMarker::new() else {
@@ -552,7 +571,7 @@ mod imp {
 pub fn init_macos_integration(
     initial_hotkey: Option<HotkeySpec>,
 ) -> (Receiver<MacEvent>, Option<String>) {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = async_channel::unbounded();
     let _ = EVENT_TX.set(tx);
     #[cfg(target_os = "macos")]
     if !is_driver_mode() {
@@ -610,6 +629,17 @@ pub fn show_and_focus() {
     #[cfg(target_os = "macos")]
     if !is_driver_mode() {
         imp::show_and_focus_app();
+    }
+}
+
+pub fn is_hidden() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        !is_driver_mode() && imp::is_app_hidden()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
     }
 }
 

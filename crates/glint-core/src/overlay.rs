@@ -239,8 +239,8 @@ pub struct LiveMetrics {
 
 const LARGE_DIR_ENTRY_THRESHOLD: usize = 4_000;
 const HUGE_DIR_ENTRY_THRESHOLD: usize = 25_000;
-const LARGE_DIR_RELIST_COOLDOWN: Duration = Duration::from_secs(10);
-const HUGE_DIR_RELIST_COOLDOWN: Duration = Duration::from_secs(30);
+const LARGE_DIR_RELIST_COOLDOWN: Duration = Duration::from_secs(60);
+const HUGE_DIR_RELIST_COOLDOWN: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 struct WriterState {
@@ -483,7 +483,10 @@ fn cmp_dfs_path(
 
 #[derive(Clone)]
 pub struct OverlayState {
-    /// Copy-on-write tombstones for `base` entries (`Arc::make_mut` avoids copying 1.7 MiB when no base entry is deleted).
+    /// Total entries in the base snapshot (used to lazily allocate `effective_tombstones`).
+    pub base_num_entries: usize,
+    /// Copy-on-write tombstones for `base` entries (lazily allocated on first deletion so a clean
+    /// overlay allocates 0 bytes instead of 1.35+ MiB of zeroes).
     pub effective_tombstones: Arc<Vec<u64>>,
     pub tombstoned_count: usize,
     pub detached_dirs: FxHashSet<u32>,
@@ -506,7 +509,8 @@ pub struct OverlayState {
 impl OverlayState {
     pub fn empty_for(base: &Snapshot) -> Self {
         Self {
-            effective_tombstones: Arc::new(vec![0u64; base.num_entries().div_ceil(64)]),
+            base_num_entries: base.num_entries(),
+            effective_tombstones: Arc::new(Vec::new()),
             tombstoned_count: 0,
             detached_dirs: FxHashSet::default(),
             meta_overrides: FxHashMap::default(),
@@ -518,6 +522,15 @@ impl OverlayState {
             needs_full_rescan: false,
             pending_dirty_dirs: FxHashMap::default(),
         }
+    }
+
+    fn ensure_tombstones_mut(&mut self) -> &mut Vec<u64> {
+        let needed = self.base_num_entries.div_ceil(64);
+        let vec = Arc::make_mut(&mut self.effective_tombstones);
+        if vec.len() < needed {
+            vec.resize(needed, 0);
+        }
+        vec
     }
 
     fn mark_pending(&mut self, logical_dir: String, recursive: bool) {
@@ -535,11 +548,11 @@ impl OverlayState {
     }
 
     fn tombstone_base_entry(&mut self, idx: usize) {
-        let w = idx >> 6;
-        if w < self.effective_tombstones.len() {
+        if idx < self.base_num_entries {
+            let w = idx >> 6;
             let bit = 1u64 << (idx & 63);
-            if self.effective_tombstones[w] & bit == 0 {
-                Arc::make_mut(&mut self.effective_tombstones)[w] |= bit;
+            if !self.is_base_tombstoned(idx) {
+                self.ensure_tombstones_mut()[w] |= bit;
                 self.tombstoned_count += 1;
             }
         }
@@ -564,12 +577,13 @@ impl OverlayState {
         let s = base.dir_start()[d] as usize;
         let e = base.dir_end()[d] as usize;
         if s < e {
-            let before = count_ones_range(&self.effective_tombstones, s, e);
-            fill_bit_range(
-                Arc::make_mut(&mut self.effective_tombstones).as_mut_slice(),
-                s,
-                e,
-            );
+            let before = if self.effective_tombstones.is_empty() {
+                0
+            } else {
+                count_ones_range(&self.effective_tombstones, s, e)
+            };
+            let slice = self.ensure_tombstones_mut().as_mut_slice();
+            fill_bit_range(slice, s, e);
             self.tombstoned_count += (e - s) - before;
             if !self.meta_overrides.is_empty() {
                 self.meta_overrides
@@ -764,6 +778,17 @@ impl LiveIndex {
     /// Clear the permission-denied directory cache (e.g. after user grants permissions or triggers Reindex).
     pub fn clear_denied_cache(&self) {
         self.writer_state.lock().unwrap().denied_cache.clear();
+    }
+
+    /// Release transient search caches (up to 64 MiB `TermCache`) and shrink idle structures
+    /// when the UI is hidden in the menu bar.
+    pub fn trim_idle_caches(&self) {
+        let view = self.view();
+        view.base_engine.clear_term_cache();
+        let mut handles = self.handles.lock().unwrap();
+        if handles.is_empty() {
+            handles.shrink_to_fit();
+        }
     }
 
     /// True if overlay size (including dead entries!), metadata overrides, tombstones, detached dirs,
@@ -1194,6 +1219,7 @@ impl LiveIndex {
             volume_uuid: view.base.header.volume_uuid,
         };
         write_walk_to_snapshot_atomic(path, &walk, meta)?;
+        drop(walk);
         let new_snap = Arc::new(Snapshot::open_mmap(path)?);
         let new_engine = Arc::new(SearchEngine::new(Arc::clone(&new_snap)));
         let mut new_overlay = OverlayState::empty_for(&new_snap);
@@ -1208,6 +1234,8 @@ impl LiveIndex {
             version: view.version + 1,
         });
         *self.current.write().unwrap() = new_view;
+        drop(view);
+        crate::platform::release_unused_memory();
         Ok(new_snap)
     }
 
@@ -2158,45 +2186,50 @@ fn reconcile_single_dir_into(
         report.skipped_incomplete = true;
     }
 
-    // Build map of disk children keyed by EXACT `raw_name` (supports case-only renames!)
-    let mut disk_children: FxHashMap<String, &RawEntry> = FxHashMap::default();
+    let is_large_reconcile = listing.entries.len() >= LARGE_DIR_ENTRY_THRESHOLD;
+
+    // Build map of disk children keyed by EXACT raw `&[u8]` (borrows directly from `listing.names`
+    // with ZERO per-entry heap `String` allocations, even for 170k-entry cache directories!).
+    let mut disk_children: FxHashMap<&[u8], &RawEntry> =
+        FxHashMap::with_capacity_and_hasher(listing.entries.len(), Default::default());
     for e in &listing.entries {
-        let raw_s = String::from_utf8_lossy(listing.name_bytes(e)).into_owned();
-        disk_children.insert(raw_s, e);
+        disk_children.insert(listing.name_bytes(e), e);
     }
 
-    // Collect currently-live children of `norm_dir` keyed by EXACT `raw_name`
-    let mut live_base_children: FxHashMap<String, u32> = FxHashMap::default();
+    // Collect currently-live base children of `norm_dir` keyed by EXACT raw `&[u8]` (0 heap allocs!)
+    let mut live_base_children: FxHashMap<&[u8], u32> = FxHashMap::default();
     if let Some(base_dir_id) = lookup_base_dir_exact_raw(base, &norm_dir) {
         if !overlay.detached_dirs.contains(&base_dir_id) {
             let s = base.dir_start()[base_dir_id as usize] as usize;
             let e = base.dir_start()[base_dir_id as usize + 1] as usize;
+            live_base_children.reserve(e.saturating_sub(s));
             let names = base.entry_name_id();
             for i in s..e {
                 if !overlay.is_base_tombstoned(i) {
-                    let rname = String::from_utf8_lossy(base.raw_name(names[i] as usize)).into_owned();
-                    live_base_children.insert(rname, i as u32);
+                    live_base_children.insert(base.raw_name(names[i] as usize), i as u32);
                 }
             }
         }
     }
 
-    let mut live_delta_children: FxHashMap<String, usize> = FxHashMap::default();
+    let mut live_delta_children: FxHashMap<Vec<u8>, usize> = FxHashMap::default();
     if let Some(idxs) = overlay.dir_to_delta_children.get(&norm_dir) {
+        live_delta_children.reserve(idxs.len());
         for &di in idxs {
             if overlay.delta_entries[di].alive {
-                live_delta_children.insert(overlay.delta_entries[di].raw_name.clone(), di);
+                live_delta_children.insert(overlay.delta_entries[di].raw_name.as_bytes().to_vec(), di);
             }
         }
     }
 
     // 1. Deletions (ONLY when listing was complete!)
     if !listing.incomplete {
-        for (rname, &base_e) in &live_base_children {
-            if !disk_children.contains_key(rname) {
+        for (&rname_bytes, &base_e) in &live_base_children {
+            if !disk_children.contains_key(rname_bytes) {
                 let fl = base.entry_flags()[base_e as usize];
                 if (fl & 0b11) == KIND_DIR {
-                    ws.denied_cache.invalidate_subtree(&join_path(&norm_dir, rname));
+                    let rname = String::from_utf8_lossy(rname_bytes);
+                    ws.denied_cache.invalidate_subtree(&join_path(&norm_dir, &rname));
                     if let Some(child_d) = base.dir_id_for_entry(base_e) {
                         overlay.detach_base_dir(base, child_d);
                     } else {
@@ -2208,11 +2241,12 @@ fn reconcile_single_dir_into(
                 report.removed += 1;
             }
         }
-        for (rname, &di) in &live_delta_children {
-            if !disk_children.contains_key(rname) {
+        for (rname_bytes, &di) in &live_delta_children {
+            if !disk_children.contains_key(rname_bytes.as_slice()) {
                 let fpath = overlay.delta_entries[di].folded_full_path.clone();
                 if overlay.delta_entries[di].is_dir {
-                    ws.denied_cache.invalidate_subtree(&join_path(&norm_dir, rname));
+                    let rname = String::from_utf8_lossy(rname_bytes);
+                    ws.denied_cache.invalidate_subtree(&join_path(&norm_dir, &rname));
                     overlay.remove_delta_subtree(&fpath);
                 } else {
                     Arc::make_mut(&mut overlay.delta_entries[di]).alive = false;
@@ -2227,11 +2261,11 @@ fn reconcile_single_dir_into(
     let mut subdirs_to_walk: Vec<String> = Vec::new();
     let mut existing_dirs_to_recurse: Vec<String> = Vec::new();
 
-    for (raw_name, re) in &disk_children {
+    for (&raw_name_bytes, &re) in &disk_children {
         let child_kind = re.kind_flags & 0b11;
         let child_is_dir = child_kind == KIND_DIR;
 
-        if let Some(&base_e) = live_base_children.get(raw_name) {
+        if let Some(&base_e) = live_base_children.get(raw_name_bytes) {
             let base_idx = base_e as usize;
             let cur = overlay
                 .meta_overrides
@@ -2259,6 +2293,7 @@ fn reconcile_single_dir_into(
                     .is_some_and(|cd| base.dir_inode()[cd as usize] != 0 && base.dir_inode()[cd as usize] != re.inode);
 
             if cur_kind != child_kind || dir_inode_replaced {
+                let raw_name = String::from_utf8_lossy(raw_name_bytes);
                 if cur_kind == KIND_DIR {
                     if let Some(cd) = base.dir_id_for_entry(base_e) {
                         overlay.detach_base_dir(base, cd);
@@ -2268,7 +2303,7 @@ fn reconcile_single_dir_into(
                 overlay.upsert_delta(DeltaEntry::new(
                     base,
                     &norm_dir,
-                    raw_name,
+                    &raw_name,
                     re.kind_flags,
                     re.size,
                     re.mtime,
@@ -2278,7 +2313,7 @@ fn reconcile_single_dir_into(
                 ));
                 report.modified += 1;
                 if child_is_dir {
-                    subdirs_to_walk.push(join_path(&norm_dir, raw_name));
+                    subdirs_to_walk.push(join_path(&norm_dir, &raw_name));
                 }
             } else {
                 if cur.size != re.size
@@ -2298,16 +2333,18 @@ fn reconcile_single_dir_into(
                     report.modified += 1;
                 }
                 if recursive && child_is_dir {
-                    existing_dirs_to_recurse.push(join_path(&norm_dir, raw_name));
+                    let raw_name = String::from_utf8_lossy(raw_name_bytes);
+                    existing_dirs_to_recurse.push(join_path(&norm_dir, &raw_name));
                 }
             }
-        } else if let Some(&di) = live_delta_children.get(raw_name) {
+        } else if let Some(&di) = live_delta_children.get(raw_name_bytes) {
             let cur_kind = overlay.delta_entries[di].flags & 0b11;
             let cur_ino = overlay.delta_entries[di].inode;
             let dir_inode_replaced =
                 child_is_dir && cur_kind == KIND_DIR && re.inode != 0 && cur_ino != 0 && cur_ino != re.inode;
 
             if cur_kind != child_kind || dir_inode_replaced {
+                let raw_name = String::from_utf8_lossy(raw_name_bytes);
                 let fpath = overlay.delta_entries[di].folded_full_path.clone();
                 if cur_kind == KIND_DIR {
                     overlay.remove_delta_subtree(&fpath);
@@ -2318,7 +2355,7 @@ fn reconcile_single_dir_into(
                 overlay.upsert_delta(DeltaEntry::new(
                     base,
                     &norm_dir,
-                    raw_name,
+                    &raw_name,
                     re.kind_flags,
                     re.size,
                     re.mtime,
@@ -2328,7 +2365,7 @@ fn reconcile_single_dir_into(
                 ));
                 report.modified += 1;
                 if child_is_dir {
-                    subdirs_to_walk.push(join_path(&norm_dir, raw_name));
+                    subdirs_to_walk.push(join_path(&norm_dir, &raw_name));
                 }
             } else {
                 let de_ref = &overlay.delta_entries[di];
@@ -2346,19 +2383,21 @@ fn reconcile_single_dir_into(
                     report.modified += 1;
                 }
                 if recursive && child_is_dir {
-                    existing_dirs_to_recurse.push(join_path(&norm_dir, raw_name));
+                    let raw_name = String::from_utf8_lossy(raw_name_bytes);
+                    existing_dirs_to_recurse.push(join_path(&norm_dir, &raw_name));
                 }
             }
         } else {
             // Brand new entry (or renamed/moved directory!)
-            let child_logical = join_path(&norm_dir, raw_name);
+            let raw_name = String::from_utf8_lossy(raw_name_bytes);
+            let child_logical = join_path(&norm_dir, &raw_name);
             if index_root == "/" && is_excluded_root_path(&child_logical) {
                 continue;
             }
             overlay.upsert_delta(DeltaEntry::new(
                 base,
                 &norm_dir,
-                raw_name,
+                &raw_name,
                 re.kind_flags,
                 re.size,
                 re.mtime,
@@ -2371,6 +2410,16 @@ fn reconcile_single_dir_into(
                 subdirs_to_walk.push(child_logical);
             }
         }
+    }
+
+    // Release large temporary diff maps & `listing` before recursing / returning so freed arenas
+    // can be handed back to macOS immediately!
+    drop(disk_children);
+    drop(live_base_children);
+    drop(live_delta_children);
+    drop(listing);
+    if is_large_reconcile {
+        crate::platform::release_unused_memory();
     }
 
     // 3. Populate newly discovered / atomically replaced directory subtrees into DeltaArena.
@@ -3074,6 +3123,56 @@ mod tests {
             &mut b3
         ));
         assert!(!cache.entries.contains_key(&c_str));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lazy_tombstones_and_idle_cache_trim() {
+        let tmp = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("glint_lazy_tomb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("sub")).unwrap();
+        std::fs::write(tmp.join("alpha.txt"), b"hello").unwrap();
+        std::fs::write(tmp.join("sub/beta.txt"), b"world").unwrap();
+
+        let walk = scan_root(tmp.as_os_str().as_encoded_bytes(), 2).unwrap();
+        let bytes = crate::snapshot::build_snapshot_bytes(&walk, SnapshotBuildMeta::default());
+        let snap = Arc::new(Snapshot::from_bytes(bytes).unwrap());
+        let live = LiveIndex::new_for_root(snap, tmp.to_str().unwrap());
+
+        // Clean overlay starts with 0-byte lazy tombstone bitset!
+        assert!(live.view().overlay.effective_tombstones.is_empty());
+
+        // Search populates TermCache and returns both files cleanly
+        let h1 = live
+            .search("txt", QueryOptions::default(), SortSpec::default())
+            .unwrap();
+        assert_eq!(live.count(h1), 2);
+        live.close(h1);
+
+        // Trimming idle caches keeps results 100% intact on subsequent searches
+        live.trim_idle_caches();
+        let h2 = live
+            .search("beta", QueryOptions::default(), SortSpec::default())
+            .unwrap();
+        assert_eq!(live.count(h2), 1);
+        live.close(h2);
+
+        // Deleting a file lazily allocates effective_tombstones and hides it from search
+        std::fs::remove_file(tmp.join("alpha.txt")).unwrap();
+        let rep = live.reconcile_dir_from_disk(tmp.to_str().unwrap()).unwrap();
+        assert_eq!(rep.removed, 1);
+        assert!(!live.view().overlay.effective_tombstones.is_empty());
+        assert_eq!(live.view().overlay.tombstoned_count, 1);
+
+        let h3 = live
+            .search("txt", QueryOptions::default(), SortSpec::default())
+            .unwrap();
+        assert_eq!(live.count(h3), 1);
+        assert_eq!(live.all_paths(h3), vec!["/sub/beta.txt".to_string()]);
+        live.close(h3);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

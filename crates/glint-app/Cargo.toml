@@ -12,6 +12,7 @@ path = "src/main.rs"
 driver = ["gpui-kit/driver"]
 
 [dependencies]
+async-channel = "2.5"
 glint-core = { path = "../glint-core" }
 gpui-kit = "1.0.0"
 image = { version = "0.25.1", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
