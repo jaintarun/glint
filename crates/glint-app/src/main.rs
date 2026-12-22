@@ -8,6 +8,7 @@ extern crate gpui_kit as gpui;
 mod history;
 mod macos;
 mod preview;
+mod settings;
 mod theme;
 
 use std::cell::Cell;
@@ -45,12 +46,15 @@ use crate::macos::MacEvent;
 use crate::preview::{
     CodeLang, PreviewContent, PreviewData, TokenKind, load_preview_with_page, tokenize_code_line,
 };
+use crate::settings::{AppSettings, HotkeySpec, PRESET_HOTKEYS};
 use crate::theme::{apply_glint_theme, palette, tabular_nums};
 
 actions!(
     glint,
     [
         Quit,
+        HideWindow,
+        OpenSettings,
         FocusSearch,
         ToggleFocus,
         ToggleHistory,
@@ -595,6 +599,11 @@ struct GlintApp {
     preview_code_font_px: f32,
     preview_code_wrap: bool,
     preview_info_expanded: bool,
+    settings: AppSettings,
+    settings_open: bool,
+    recording_hotkey: bool,
+    hotkey_feedback: Option<(bool, String)>,
+    suppress_blur_hide: bool,
     suppress_select_close_history: bool,
     last_table_width_px: i32,
     search_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -607,6 +616,8 @@ impl GlintApp {
     fn new(
         backend: Arc<Mutex<SharedBackend>>,
         mac_events: Arc<Mutex<Receiver<MacEvent>>>,
+        settings: AppSettings,
+        initial_hotkey_err: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -679,11 +690,56 @@ impl GlintApp {
                     if let Some(path) = table.update(cx, |t, _| t.delegate_mut().full_path_at(*ix)) {
                         this.selected_path = Some(path.clone());
                         spawn_open(&path);
+                        if this.settings.hide_on_open {
+                            macos::hide_to_menubar();
+                        }
                     }
                     cx.notify();
                 }
                 _ => {}
             }
+        }));
+
+        // Instant Spotlight/Raycast auto-hide when clicking outside Glint (window deactivation)
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                if this.recording_hotkey {
+                    this.cancel_hotkey_recording(cx);
+                }
+                if !macos::is_driver_mode()
+                    && this.settings.hide_on_blur
+                    && !this.settings_open
+                    && !this.suppress_blur_hide
+                {
+                    this.history_open = false;
+                    macos::hide_to_menubar();
+                }
+                this.suppress_blur_hide = false;
+            } else {
+                macos::enforce_accessory_and_launcher_windows();
+                if this.ui_refresh_pending {
+                    this.ui_refresh_pending = false;
+                    this.last_live_refresh = Some(Instant::now());
+                    this.run_search_live(cx);
+                }
+            }
+        }));
+
+        // Global Shortcut Recorder keystroke interceptor (only active while recording a new shortcut!)
+        let weak_for_rec = cx.weak_entity();
+        subscriptions.push(cx.intercept_keystrokes(move |ev: &KeystrokeEvent, window, cx| {
+            let Some(entity) = weak_for_rec.upgrade() else {
+                return;
+            };
+            let is_recording = entity.read(cx).recording_hotkey && entity.read(cx).settings_open;
+            if !is_recording {
+                return;
+            }
+            cx.stop_propagation();
+            let ks = ev.keystroke.clone();
+            entity.update(cx, |this, cx| {
+                this.handle_recorded_keystroke(&ks, window, cx);
+            });
         }));
 
         // Poll macOS native events (50ms) + background indexer / settle history (250ms)
@@ -722,6 +778,9 @@ impl GlintApp {
                             }
                             MacEvent::TogglePreview => {
                                 app.toggle_preview(cx);
+                            }
+                            MacEvent::OpenSettings => {
+                                app.open_settings_modal(cx);
                             }
                             MacEvent::Reindex => {
                                 app.trigger_reindex();
@@ -838,6 +897,11 @@ impl GlintApp {
             preview_code_font_px: 12.0,
             preview_code_wrap: false,
             preview_info_expanded: false,
+            settings,
+            settings_open: false,
+            recording_hotkey: false,
+            hotkey_feedback: initial_hotkey_err.map(|e| (false, e)),
+            suppress_blur_hide: false,
             suppress_select_close_history: false,
             last_table_width_px: 0,
             search_bounds: Rc::new(Cell::new(None)),
@@ -1270,6 +1334,9 @@ impl GlintApp {
         self.record_current_query(true);
         if let Some(p) = self.current_selected_path(cx) {
             spawn_open(&p);
+            if self.settings.hide_on_open {
+                macos::hide_to_menubar();
+            }
         }
     }
 
@@ -1277,6 +1344,9 @@ impl GlintApp {
         self.record_current_query(true);
         if let Some(p) = self.current_selected_path(cx) {
             let _ = Command::new("open").arg("-R").arg(&p).spawn();
+            if self.settings.hide_on_open {
+                macos::hide_to_menubar();
+            }
         }
     }
 
@@ -1290,8 +1360,693 @@ impl GlintApp {
     fn quick_look_selected(&mut self, cx: &mut Context<Self>) {
         self.record_current_query(true);
         if let Some(p) = self.current_selected_path(cx) {
+            // Quick Look opens an external panel that temporarily steals window focus.
+            self.suppress_blur_hide = true;
             let _ = Command::new("qlmanage").arg("-p").arg(&p).spawn();
         }
+    }
+
+    // --- Global Shortcut & Launcher Settings State Machine ---
+
+    fn open_settings_modal(&mut self, cx: &mut Context<Self>) {
+        self.history_open = false;
+        self.settings_open = true;
+        self.recording_hotkey = false;
+        cx.notify();
+    }
+
+    fn close_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recording_hotkey {
+            self.cancel_hotkey_recording(cx);
+        }
+        self.settings_open = false;
+        self.hotkey_feedback = None;
+        self.input_state.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn start_hotkey_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.recording_hotkey = true;
+        self.hotkey_feedback = None;
+        // Suspend current Carbon hotkey so pressing it doesn't hide Glint mid-recording!
+        macos::suspend_global_hotkey();
+        // Move focus off search input so typed characters never leak into the query box.
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn cancel_hotkey_recording(&mut self, cx: &mut Context<Self>) {
+        if !self.recording_hotkey {
+            return;
+        }
+        self.recording_hotkey = false;
+        // Restore previously active Carbon hotkey cleanly.
+        let _ = macos::update_global_hotkey(self.settings.global_hotkey);
+        cx.notify();
+    }
+
+    fn apply_global_hotkey(&mut self, new_spec: Option<HotkeySpec>, cx: &mut Context<Self>) {
+        if let Some(spec) = new_spec {
+            if let Err(msg) = spec.validate() {
+                self.hotkey_feedback = Some((false, msg.to_string()));
+                cx.notify();
+                return;
+            }
+        }
+        match macos::update_global_hotkey(new_spec) {
+            Ok(()) => {
+                self.settings.global_hotkey = new_spec;
+                self.settings.save_default();
+                self.recording_hotkey = false;
+                let msg = match new_spec {
+                    Some(s) => format!("Global shortcut updated to {}.", s.display_label()),
+                    None => "Global shortcut disabled. Use the menu bar icon to open Glint."
+                        .to_string(),
+                };
+                self.hotkey_feedback = Some((true, msg));
+            }
+            Err(err) => {
+                self.recording_hotkey = false;
+                self.hotkey_feedback = Some((false, err));
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_recorded_keystroke(
+        &mut self,
+        ks: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let no_mods = !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.shift
+            && !ks.modifiers.platform;
+        let key_lower = ks.key.to_ascii_lowercase();
+
+        if no_mods && key_lower == "escape" {
+            self.cancel_hotkey_recording(cx);
+            window.focus(&self.focus_handle, cx);
+            return;
+        }
+        if no_mods && (key_lower == "backspace" || key_lower == "delete") {
+            self.apply_global_hotkey(None, cx);
+            return;
+        }
+        let Some(spec) = HotkeySpec::from_gpui_keystroke(ks) else {
+            // Lone modifier press or unsupported key — keep waiting for the full chord.
+            return;
+        };
+        if let Err(msg) = spec.validate() {
+            // Stay in recording mode so the user can immediately try another shortcut.
+            self.hotkey_feedback = Some((false, msg.to_string()));
+            cx.notify();
+            return;
+        }
+        self.apply_global_hotkey(Some(spec), cx);
+    }
+
+    fn render_settings_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let pal = palette(is_dark);
+        let bg = theme.background;
+        let surface = theme.secondary;
+        let border = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let primary = theme.primary;
+        let primary_fg = theme.primary_foreground;
+        let primary_hover = theme.primary_hover;
+        let primary_active = theme.primary_active;
+        let sec_active = theme.secondary_active;
+        let ring = theme.ring;
+
+        let active_hotkey = self.settings.global_hotkey;
+        let recording = self.recording_hotkey;
+        let is_default = active_hotkey == Some(HotkeySpec::DEFAULT);
+
+        let keycap_bg = if is_dark {
+            hsla(0.0, 0.0, 0.22, 1.0)
+        } else {
+            hsla(0.0, 0.0, 1.0, 1.0)
+        };
+        let keycap_border = if is_dark {
+            hsla(0.0, 0.0, 0.32, 1.0)
+        } else {
+            hsla(214.0 / 360.0, 0.16, 0.80, 1.0)
+        };
+        let backdrop_bg = if is_dark {
+            hsla(0.0, 0.0, 0.0, 0.56)
+        } else {
+            hsla(0.0, 0.0, 0.0, 0.24)
+        };
+        let ok_bg = if is_dark {
+            hsla(142.0 / 360.0, 0.45, 0.20, 0.42)
+        } else {
+            hsla(142.0 / 360.0, 0.55, 0.93, 1.0)
+        };
+        let ok_fg = if is_dark {
+            hsla(142.0 / 360.0, 0.70, 0.68, 1.0)
+        } else {
+            hsla(142.0 / 360.0, 0.65, 0.28, 1.0)
+        };
+        let err_bg = if is_dark {
+            hsla(0.0, 0.50, 0.22, 0.45)
+        } else {
+            hsla(0.0, 0.75, 0.95, 1.0)
+        };
+        let err_fg = if is_dark {
+            hsla(0.0, 0.85, 0.72, 1.0)
+        } else {
+            hsla(0.0, 0.70, 0.40, 1.0)
+        };
+
+        // Native-looking macOS pill switch builder
+        let make_switch = move |id: &'static str, label: &'static str, on: bool| {
+            let track_bg = if on { primary } else { border };
+            div()
+                .id(id)
+                .test_support()
+                .role(Role::Switch)
+                .aria_label(label)
+                .w(px(34.))
+                .h(px(20.))
+                .p(px(2.))
+                .rounded_full()
+                .bg(track_bg)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .when(on, |el| el.justify_end())
+                .when(!on, |el| el.justify_start())
+                .child(
+                    div()
+                        .size(px(16.))
+                        .rounded_full()
+                        .bg(gpui::white())
+                        .shadow_sm(),
+                )
+        };
+
+        // Recorder inner content: live keycaps or active recording prompt
+        let recorder_left: AnyElement = if recording {
+            h_flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().size(px(8.)).rounded_full().bg(primary))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .line_height(px(18.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(primary)
+                        .child("Press your new shortcut…"),
+                )
+                .into_any_element()
+        } else if let Some(spec) = active_hotkey {
+            let mut row = h_flex().items_center().gap(px(5.));
+            for cap in spec.keycaps() {
+                row = row.child(
+                    div()
+                        .min_w(px(26.))
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .bg(keycap_bg)
+                        .border_1()
+                        .border_color(keycap_border)
+                        .shadow_xs()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .child(cap),
+                );
+            }
+            row.into_any_element()
+        } else {
+            div()
+                .text_size(px(13.))
+                .line_height(px(18.))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(muted)
+                .child("No shortcut assigned")
+                .into_any_element()
+        };
+
+        let recorder_right_label = if recording {
+            "Esc cancel · ⌫ disable"
+        } else {
+            "Click to record"
+        };
+
+        let mut presets_row = h_flex().items_center().gap(px(6.)).flex_wrap();
+        for &(label, spec) in PRESET_HOTKEYS {
+            let is_active = active_hotkey == Some(spec);
+            let pill_bg = if is_active {
+                pal.active_toggle_bg
+            } else {
+                surface
+            };
+            let pill_border = if is_active { ring } else { border };
+            let pill_fg = if is_active { pal.active_toggle_fg } else { fg };
+            presets_row = presets_row.child(
+                div()
+                    .id(SharedString::from(format!("preset-hk-{label}")))
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(format!("Use preset {label}"))
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .bg(pill_bg)
+                    .border_1()
+                    .border_color(pill_border)
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .font_weight(if is_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(pill_fg)
+                    .when(!is_active, move |el| {
+                        el.hover(move |s| s.bg(pal.hover_row_bg))
+                            .active(move |s| s.bg(sec_active))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_global_hotkey(Some(spec), cx);
+                    }))
+                    .child(if spec == HotkeySpec::DEFAULT {
+                        format!("{label} (Default)")
+                    } else {
+                        label.to_string()
+                    }),
+            );
+        }
+
+        div()
+            .id("settings-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(backdrop_bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                this.close_settings_modal(window, cx);
+            }))
+            .child(
+                v_flex()
+                    .id("settings-modal")
+                    .w(px(500.))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .rounded(px(14.))
+                    .shadow_2xl()
+                    .overflow_hidden()
+                    // Stop backdrop click from dismissing when clicking inside modal card
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    // Modal Header
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px(px(20.))
+                            .py(px(16.))
+                            .items_center()
+                            .justify_between()
+                            .bg(surface)
+                            .border_b_1()
+                            .border_color(border)
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.))
+                                            .line_height(px(20.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(fg)
+                                            .child("Global Shortcut & Launcher"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .line_height(px(16.))
+                                            .font_weight(FontWeight::NORMAL)
+                                            .text_color(muted)
+                                            .child("Summon and dismiss Glint from anywhere on macOS"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-close-settings")
+                                    .test_support()
+                                    .role(Role::Button)
+                                    .aria_label("Close Settings")
+                                    .size(px(26.))
+                                    .rounded(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_color(muted)
+                                    .hover(move |s| s.bg(pal.hover_row_bg).text_color(fg))
+                                    .active(move |s| s.bg(sec_active).text_color(fg))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_settings_modal(window, cx);
+                                    }))
+                                    .child(Icon::new(IconName::Close).size(px(14.))),
+                            ),
+                    )
+                    // Modal Body
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p(px(20.))
+                            .gap(px(18.))
+                            // Section 1: Global Hotkey Recorder
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap(px(10.))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .line_height(px(16.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(fg)
+                                                    .child("GLOBAL SHORTCUT"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .line_height(px(15.))
+                                                    .text_color(muted)
+                                                    .child("Works in any app & full-screen Space"),
+                                            ),
+                                    )
+                                    // Interactive Recorder Box
+                                    .child(
+                                        h_flex()
+                                            .id("btn-record-hotkey")
+                                            .test_support()
+                                            .role(Role::Button)
+                                            .aria_label(if recording {
+                                                "Recording Global Shortcut"
+                                            } else {
+                                                "Record New Global Shortcut"
+                                            })
+                                            .w_full()
+                                            .h(px(48.))
+                                            .px(px(14.))
+                                            .rounded(px(10.))
+                                            .bg(if recording {
+                                                pal.active_toggle_bg
+                                            } else {
+                                                surface
+                                            })
+                                            .border_1()
+                                            .border_color(if recording { ring } else { border })
+                                            .items_center()
+                                            .justify_between()
+                                            .cursor_pointer()
+                                            .when(!recording, move |el| {
+                                                el.hover(move |s| s.border_color(ring))
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                if this.recording_hotkey {
+                                                    this.cancel_hotkey_recording(cx);
+                                                } else {
+                                                    this.start_hotkey_recording(window, cx);
+                                                }
+                                            }))
+                                            .child(recorder_left)
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .line_height(px(15.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if recording { primary } else { muted })
+                                                    .child(recorder_right_label),
+                                            ),
+                                    )
+                                    // Inline validation / live registration feedback
+                                    .when_some(self.hotkey_feedback.clone(), |el, (ok, msg)| {
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .px(px(10.))
+                                                .py(px(7.))
+                                                .rounded(px(7.))
+                                                .bg(if ok { ok_bg } else { err_bg })
+                                                .text_size(px(12.))
+                                                .line_height(px(16.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if ok { ok_fg } else { err_fg })
+                                                .child(msg),
+                                        )
+                                    })
+                                    // Quick Preset Chips
+                                    .child(
+                                        v_flex()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .line_height(px(15.))
+                                                    .text_color(muted)
+                                                    .child("Quick presets"),
+                                            )
+                                            .child(presets_row),
+                                    )
+                                    // Reset / Disable actions
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .pt(px(2.))
+                                            .child(
+                                                div()
+                                                    .id("btn-reset-hotkey")
+                                                    .test_support()
+                                                    .role(Role::Button)
+                                                    .aria_label("Reset to Default Shortcut")
+                                                    .h(px(26.))
+                                                    .px(px(10.))
+                                                    .rounded(px(6.))
+                                                    .bg(surface)
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(12.))
+                                                    .line_height(px(16.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if is_default { muted } else { fg })
+                                                    .when(!is_default, |el| {
+                                                        el.cursor_pointer()
+                                                            .hover(move |s| s.bg(pal.hover_row_bg))
+                                                            .active(move |s| s.bg(sec_active))
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.apply_global_hotkey(
+                                                                    Some(HotkeySpec::DEFAULT),
+                                                                    cx,
+                                                                );
+                                                            }))
+                                                    })
+                                                    .child("Reset to Default (⌥Space)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-disable-hotkey")
+                                                    .test_support()
+                                                    .role(Role::Button)
+                                                    .aria_label("Disable Global Shortcut")
+                                                    .h(px(26.))
+                                                    .px(px(10.))
+                                                    .rounded(px(6.))
+                                                    .bg(surface)
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(12.))
+                                                    .line_height(px(16.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if active_hotkey.is_none() {
+                                                        muted
+                                                    } else {
+                                                        fg
+                                                    })
+                                                    .when(active_hotkey.is_some(), |el| {
+                                                        el.cursor_pointer()
+                                                            .hover(move |s| s.bg(pal.hover_row_bg))
+                                                            .active(move |s| s.bg(sec_active))
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.apply_global_hotkey(None, cx);
+                                                            }))
+                                                    })
+                                                    .child("Disable"),
+                                            ),
+                                    ),
+                            )
+                            // Divider
+                            .child(div().w_full().h(px(1.)).bg(border))
+                            // Section 2: Launcher Behavior
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap(px(12.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .line_height(px(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(fg)
+                                            .child("LAUNCHER BEHAVIOR"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.))
+                                            .child(
+                                                v_flex()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.))
+                                                            .line_height(px(18.))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(fg)
+                                                            .child("Hide when clicking outside"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .line_height(px(15.))
+                                                            .text_color(muted)
+                                                            .child("Dismiss Glint completely when you switch to another app."),
+                                                    ),
+                                            )
+                                            .child(
+                                                make_switch(
+                                                    "toggle-hide-on-blur",
+                                                    "Hide when clicking outside",
+                                                    self.settings.hide_on_blur,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.settings.hide_on_blur =
+                                                        !this.settings.hide_on_blur;
+                                                    this.settings.save_default();
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.))
+                                            .child(
+                                                v_flex()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.))
+                                                            .line_height(px(18.))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(fg)
+                                                            .child("Hide after opening a file"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .line_height(px(15.))
+                                                            .text_color(muted)
+                                                            .child("Close Glint automatically on Enter, ⌘O, or double-click."),
+                                                    ),
+                                            )
+                                            .child(
+                                                make_switch(
+                                                    "toggle-hide-on-open",
+                                                    "Hide after opening a file",
+                                                    self.settings.hide_on_open,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.settings.hide_on_open =
+                                                        !this.settings.hide_on_open;
+                                                    this.settings.save_default();
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Modal Footer
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px(px(20.))
+                            .py(px(12.))
+                            .items_center()
+                            .justify_between()
+                            .bg(surface)
+                            .border_t_1()
+                            .border_color(border)
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .line_height(px(15.))
+                                    .text_color(muted)
+                                    .child("Menu bar accessory · Hidden from Dock & ⌘Tab"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-settings-done")
+                                    .test_support()
+                                    .role(Role::Button)
+                                    .aria_label("Done")
+                                    .h(px(28.))
+                                    .px(px(14.))
+                                    .rounded(px(7.))
+                                    .bg(primary)
+                                    .text_color(primary_fg)
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .hover(move |s| s.bg(primary_hover))
+                                    .active(move |s| s.bg(primary_active))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_settings_modal(window, cx);
+                                    }))
+                                    .child("Done"),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn trigger_reindex(&self) {
@@ -2327,10 +3082,12 @@ impl Render for GlintApp {
         });
 
         let selected_preview = self.selected_path.clone().unwrap_or_else(|| {
-            format!(
-                "{} Summon · ⌘⇧H History · ⌘P Preview · ⏎ Open · ⌘R Finder",
-                macos::hotkey_display_label()
-            )
+            let hk = self
+                .settings
+                .global_hotkey
+                .map(|h| format!("{} Summon · ", h.display_label()))
+                .unwrap_or_default();
+            format!("{hk}⌘, Shortcut · ⌘⇧H History · ⌘P Preview · ⏎ Open")
         });
 
         let search_bounds_slot = Rc::clone(&self.search_bounds);
@@ -2481,8 +3238,29 @@ impl Render for GlintApp {
             .on_action(cx.listener(|this, _: &QuickLookSelected, _, cx| {
                 this.quick_look_selected(cx);
             }))
+            .on_action(cx.listener(|this, _: &HideWindow, window, cx| {
+                if this.settings_open {
+                    this.close_settings_modal(window, cx);
+                } else {
+                    this.history_open = false;
+                    macos::hide_to_menubar();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                if this.settings_open {
+                    this.close_settings_modal(window, cx);
+                } else {
+                    this.open_settings_modal(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ClearOrEscape, window, cx| {
-                if this.history_open {
+                if this.settings_open {
+                    if this.recording_hotkey {
+                        this.cancel_hotkey_recording(cx);
+                    } else {
+                        this.close_settings_modal(window, cx);
+                    }
+                } else if this.history_open {
                     this.history_open = false;
                     this.input_state.update(cx, |s, cx| s.focus(window, cx));
                     cx.notify();
@@ -2645,6 +3423,55 @@ impl Render for GlintApp {
                     )
                     // Subtle divider before secondary utilities
                     .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(border))
+                    // Global Shortcut badge & Launcher Settings button (⌘,)
+                    .child({
+                        let hk_label = self
+                            .settings
+                            .global_hotkey
+                            .map(|h| h.display_label())
+                            .unwrap_or_else(|| "Shortcut".to_string());
+                        let is_open = self.settings_open;
+                        let pill_bg = if is_open {
+                            pal.active_toggle_bg
+                        } else {
+                            pal.search_bg
+                        };
+                        let pill_border = if is_open { ring } else { border };
+                        let pill_fg = if is_open { pal.active_toggle_fg } else { muted };
+                        div()
+                            .id("btn-shortcut-settings")
+                            .test_support()
+                            .role(Role::Button)
+                            .aria_label("Shortcut Settings")
+                            .h(px(26.))
+                            .px(px(8.))
+                            .rounded(px(6.))
+                            .bg(pill_bg)
+                            .border_1()
+                            .border_color(pill_border)
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .line_height(px(15.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pill_fg)
+                            .when(!is_open, move |el| {
+                                el.hover(move |s| s.bg(pal.hover_row_bg).text_color(fg))
+                                    .active(move |s| s.bg(sec_active).text_color(fg))
+                            })
+                            .tooltip(|w, cx| {
+                                Tooltip::new("Global Shortcut & Launcher Settings (⌘,)").build(w, cx)
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.settings_open {
+                                    this.close_settings_modal(window, cx);
+                                } else {
+                                    this.open_settings_modal(cx);
+                                }
+                            }))
+                            .child(hk_label)
+                    })
                     // Re-index utility (12/16 NORMAL — visibly secondary)
                     .child(
                         make_toggle(
@@ -3020,6 +3847,10 @@ impl Render for GlintApp {
                             .child(selected_preview),
                     ),
             )
+            // --- Global Shortcut & Launcher Settings Modal ---
+            .when(self.settings_open, |root| {
+                root.child(self.render_settings_modal(cx))
+            })
     }
 }
 
@@ -3362,92 +4193,116 @@ fn main() {
     }));
     spawn_backend_driver(Arc::clone(&backend));
 
-    gpui_kit::application()
-        .with_assets(Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            apply_glint_theme(cx);
-            let mac_events = Arc::new(Mutex::new(macos::init_macos_integration()));
-            cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.on_window_closed(|cx, _| {
-                if macos::is_driver_mode() && cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
+    // Start in macOS Accessory policy (`WindowingRequest::Headless`) so Glint NEVER flashes
+    // a Dock icon or enters `⌘Tab` / running-apps taskbar, just like Spotlight/Raycast.
+    let mut app = gpui_kit::application().with_assets(Assets);
+    if !macos::is_driver_mode() {
+        app = app.with_windowing(WindowingRequest::Headless);
+    }
 
-            cx.set_menus(vec![Menu {
-                name: "Glint".into(),
-                items: vec![
-                    MenuItem::action("Search History…", ToggleHistory),
-                    MenuItem::action("Toggle Preview Pane", TogglePreview),
-                    MenuItem::separator(),
-                    MenuItem::action("Quit Glint", Quit),
-                ],
-                disabled: false,
-            }]);
+    app.run(move |cx| {
+        if !macos::is_driver_mode() {
+            cx.set_activation_policy(ActivationPolicy::Accessory);
+        }
+        gpui_kit::init(cx);
+        apply_glint_theme(cx);
 
-            cx.bind_keys([
-                KeyBinding::new("cmd-q", Quit, None),
-                KeyBinding::new("cmd-f", FocusSearch, Some("GlintApp")),
-                KeyBinding::new("tab", ToggleFocus, Some("GlintApp")),
-                KeyBinding::new("cmd-shift-h", ToggleHistory, Some("GlintApp")),
-                KeyBinding::new("cmd-p", TogglePreview, Some("GlintApp")),
-                KeyBinding::new("alt-p", TogglePreview, Some("GlintApp")),
-                KeyBinding::new("cmd-=", PreviewZoomIn, Some("GlintApp")),
-                KeyBinding::new("cmd-+", PreviewZoomIn, Some("GlintApp")),
-                KeyBinding::new("cmd--", PreviewZoomOut, Some("GlintApp")),
-                KeyBinding::new("cmd-0", PreviewZoomReset, Some("GlintApp")),
-                KeyBinding::new("cmd-[", PreviewPrevPage, Some("GlintApp")),
-                KeyBinding::new("cmd-]", PreviewNextPage, Some("GlintApp")),
-                KeyBinding::new("alt-up", HistoryPrev, Some("GlintApp")),
-                KeyBinding::new("ctrl-p", HistoryPrev, Some("GlintApp")),
-                KeyBinding::new("alt-down", HistoryNext, Some("GlintApp")),
-                KeyBinding::new("ctrl-n", HistoryNext, Some("GlintApp")),
-                KeyBinding::new("cmd-o", OpenSelected, Some("GlintApp")),
-                KeyBinding::new("cmd-r", RevealInFinder, Some("GlintApp")),
-                KeyBinding::new("cmd-shift-c", CopySelectedPath, Some("GlintApp")),
-                KeyBinding::new("cmd-y", QuickLookSelected, Some("GlintApp")),
-                KeyBinding::new("escape", ClearOrEscape, Some("GlintApp")),
-            ]);
+        let settings = AppSettings::load_default();
+        let (mac_rx, initial_hotkey_err) = macos::init_macos_integration(settings.global_hotkey);
+        let mac_events = Arc::new(Mutex::new(mac_rx));
 
-            let window_options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(
-                    None,
-                    size(px(1160.), px(720.)),
-                    cx,
-                )),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Glint".into()),
-                    appears_transparent: false,
-                    ..Default::default()
-                }),
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_window_closed(|cx, _| {
+            if macos::is_driver_mode() && cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        cx.set_menus(vec![Menu {
+            name: "Glint".into(),
+            items: vec![
+                MenuItem::action("Shortcut & Launcher Settings…", OpenSettings),
+                MenuItem::action("Search History…", ToggleHistory),
+                MenuItem::action("Toggle Preview Pane", TogglePreview),
+                MenuItem::separator(),
+                MenuItem::action("Hide Glint", HideWindow),
+                MenuItem::action("Quit Glint", Quit),
+            ],
+            disabled: false,
+        }]);
+
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-w", HideWindow, Some("GlintApp")),
+            KeyBinding::new("cmd-,", OpenSettings, Some("GlintApp")),
+            KeyBinding::new("cmd-f", FocusSearch, Some("GlintApp")),
+            KeyBinding::new("tab", ToggleFocus, Some("GlintApp")),
+            KeyBinding::new("cmd-shift-h", ToggleHistory, Some("GlintApp")),
+            KeyBinding::new("cmd-p", TogglePreview, Some("GlintApp")),
+            KeyBinding::new("alt-p", TogglePreview, Some("GlintApp")),
+            KeyBinding::new("cmd-=", PreviewZoomIn, Some("GlintApp")),
+            KeyBinding::new("cmd-+", PreviewZoomIn, Some("GlintApp")),
+            KeyBinding::new("cmd--", PreviewZoomOut, Some("GlintApp")),
+            KeyBinding::new("cmd-0", PreviewZoomReset, Some("GlintApp")),
+            KeyBinding::new("cmd-[", PreviewPrevPage, Some("GlintApp")),
+            KeyBinding::new("cmd-]", PreviewNextPage, Some("GlintApp")),
+            KeyBinding::new("alt-up", HistoryPrev, Some("GlintApp")),
+            KeyBinding::new("ctrl-p", HistoryPrev, Some("GlintApp")),
+            KeyBinding::new("alt-down", HistoryNext, Some("GlintApp")),
+            KeyBinding::new("ctrl-n", HistoryNext, Some("GlintApp")),
+            KeyBinding::new("cmd-o", OpenSelected, Some("GlintApp")),
+            KeyBinding::new("cmd-r", RevealInFinder, Some("GlintApp")),
+            KeyBinding::new("cmd-shift-c", CopySelectedPath, Some("GlintApp")),
+            KeyBinding::new("cmd-y", QuickLookSelected, Some("GlintApp")),
+            KeyBinding::new("escape", ClearOrEscape, Some("GlintApp")),
+        ]);
+
+        let window_options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(
+                None,
+                size(px(1160.), px(720.)),
+                cx,
+            )),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Glint".into()),
+                appears_transparent: false,
                 ..Default::default()
-            };
+            }),
+            ..Default::default()
+        };
 
-            let backend_for_win = Arc::clone(&backend);
-            let mac_events_for_win = Arc::clone(&mac_events);
-            gpui_kit::open_window(window_options, cx, move |window, cx| {
-                window.set_window_title("Glint");
-                if !macos::is_driver_mode() {
-                    // Clicking red close button hides Glint to the menu bar so the live
-                    // 13M+ FSEvents index stays hot; use ⌘Q or Menu Bar → Quit to exit.
-                    window.on_window_should_close(cx, |_, _| {
-                        macos::hide_to_menubar();
-                        false
-                    });
-                }
-                cx.new(|cx| {
-                    GlintApp::new(
-                        Arc::clone(&backend_for_win),
-                        Arc::clone(&mac_events_for_win),
-                        window,
-                        cx,
-                    )
-                })
+        let backend_for_win = Arc::clone(&backend);
+        let mac_events_for_win = Arc::clone(&mac_events);
+        gpui_kit::open_window(window_options, cx, move |window, cx| {
+            window.set_window_title("Glint");
+            if !macos::is_driver_mode() {
+                // Clicking red close button hides Glint completely while keeping the
+                // live 13M+ FSEvents index warm; use ⌘Q or Menu Bar → Quit to exit.
+                window.on_window_should_close(cx, |_, _| {
+                    macos::hide_to_menubar();
+                    false
+                });
+            }
+            cx.new(|cx| {
+                GlintApp::new(
+                    Arc::clone(&backend_for_win),
+                    Arc::clone(&mac_events_for_win),
+                    settings,
+                    initial_hotkey_err,
+                    window,
+                    cx,
+                )
             })
-            .detach_and_log_err(cx);
-            cx.activate(true);
+        })
+        .detach_and_log_err(cx);
+
+        if !macos::is_driver_mode() {
+            cx.set_activation_policy(ActivationPolicy::Accessory);
+            macos::enforce_accessory_and_launcher_windows();
             macos::show_and_focus();
-        });
+        } else {
+            cx.activate(true);
+        }
+    });
 }
