@@ -725,21 +725,38 @@ impl GlintApp {
             }
         }));
 
-        // Global Shortcut Recorder keystroke interceptor (only active while recording a new shortcut!)
+        // Global Shortcut Recorder & Option-key shortcut interceptor
+        // (intercepting `⌥P` here prevents macOS IME from typing `π` into the search field!)
         let weak_for_rec = cx.weak_entity();
         subscriptions.push(cx.intercept_keystrokes(move |ev: &KeystrokeEvent, window, cx| {
             let Some(entity) = weak_for_rec.upgrade() else {
                 return;
             };
-            let is_recording = entity.read(cx).recording_hotkey && entity.read(cx).settings_open;
-            if !is_recording {
+            let (settings_open, is_recording) = {
+                let r = entity.read(cx);
+                (r.settings_open, r.recording_hotkey && r.settings_open)
+            };
+            let ks = &ev.keystroke;
+            if is_recording {
+                cx.stop_propagation();
+                let ks = ks.clone();
+                entity.update(cx, |this, cx| {
+                    this.handle_recorded_keystroke(&ks, window, cx);
+                });
                 return;
             }
-            cx.stop_propagation();
-            let ks = ev.keystroke.clone();
-            entity.update(cx, |this, cx| {
-                this.handle_recorded_keystroke(&ks, window, cx);
-            });
+            if !settings_open
+                && ks.modifiers.alt
+                && !ks.modifiers.platform
+                && !ks.modifiers.control
+                && !ks.modifiers.shift
+                && (ks.key.eq_ignore_ascii_case("p") || ks.key == "π")
+            {
+                cx.stop_propagation();
+                entity.update(cx, |this, cx| {
+                    this.toggle_preview(cx);
+                });
+            }
         }));
 
         // Poll macOS native events (50ms) + background indexer / settle history (250ms)
@@ -3442,12 +3459,12 @@ impl Render for GlintApp {
                             this.run_search(cx);
                         })),
                     )
-                    // Preview Pane toggle (⌘P / ⌥P)
+                    // Preview Pane toggle (⌥P / ⌘P) with inline `⌥P` hint
                     .child(
                         make_toggle(
                             "btn-preview",
                             "Preview",
-                            "Toggle Preview Pane (⌘P or ⌥P)",
+                            "Toggle Preview Pane (⌥P or ⌘P)",
                             Some(if self.preview_open {
                                 IconName::PanelRightOpen
                             } else {
@@ -3455,6 +3472,20 @@ impl Render for GlintApp {
                             }),
                             self.preview_open,
                             FontWeight::MEDIUM,
+                        )
+                        .child(
+                            div()
+                                .ml(px(2.))
+                                .text_size(px(10.))
+                                .line_height(px(14.))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(if self.preview_open {
+                                    pal.active_toggle_fg
+                                } else {
+                                    muted
+                                })
+                                .opacity(0.75)
+                                .child("⌥P"),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_preview(cx);

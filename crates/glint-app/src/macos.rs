@@ -325,7 +325,7 @@ mod imp {
 
             let item_preview = NSMenuItem::initWithTitle_action_keyEquivalent(
                 mtm.alloc(),
-                &NSString::from_str("Toggle Preview Pane"),
+                &NSString::from_str("Toggle Preview Pane (⌥P)"),
                 Some(sel!(onTogglePreview:)),
                 &NSString::from_str(""),
             );
